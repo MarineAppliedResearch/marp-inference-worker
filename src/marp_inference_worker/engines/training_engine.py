@@ -507,6 +507,26 @@ def _epoch_metrics(trainer: Any) -> dict[str, Any]:
             # read, neither is reported.
             metrics.pop("end_offset_s", None)
 
+    # This epoch's scores for each species, in the same blocks the end-of-run
+    # report sends. The validator has just computed them for its own printout;
+    # without this they were seen only once, for the best checkpoint at the end,
+    # so a species collapsing mid-run was invisible until the run was over.
+    #
+    # Read off `trainer.validator.metrics`, which still holds this epoch's
+    # per-class arrays here: `clear_stats` empties only the raw accumulators.
+    validator_metrics = getattr(getattr(trainer, "validator", None), "metrics", None)
+    if validator_metrics is not None:
+        try:
+            families = _metric_families(validator_metrics)
+        except Exception:
+            # Per-species numbers that cannot be read must not cost the epoch
+            # the aggregate numbers above.
+            families = []
+
+        # Omitted rather than sent empty: nothing scored is absence.
+        if families:
+            metrics["metric_families"] = families
+
     return metrics
 
 

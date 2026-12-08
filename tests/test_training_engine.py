@@ -1266,6 +1266,52 @@ def a_finished_trainer(matrix=None, curves=None, names=None):
     return trainer
 
 
+# test_every_epoch_reports_each_species()
+# Verifies an epoch carries its per-species scores, not only the aggregate.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+#
+# The per-class numbers used to leave the worker once, for the best checkpoint
+# at the end. A run whose rare species collapsed by epoch 8 looked fine on the
+# overall curve, which is how the CAMPA group-1 run was misread.
+def test_every_epoch_reports_each_species(tmp_path) -> None:
+
+    trainer = a_finished_trainer()
+    trainer.metrics = {"metrics/mAP50(B)": 0.64}
+
+    ctx = RecordingContext()
+    state = training_module._RunState(ctx=ctx, total_epochs=2, run_root=tmp_path)
+    state.on_epoch_end(trainer)
+
+    step, phase, reported = ctx.metrics[0]
+    assert (step, phase) == (1, "training")
+
+    # The aggregate is untouched beside it.
+    assert reported["metrics/mAP50(B)"] == pytest.approx(0.64)
+
+    [block] = reported["metric_families"]
+    assert block["family"] == "box"
+
+    # Rows name their own class and carry their counts by class id: Rockfish
+    # was never evaluated and has no row, and Cookie star keeps its own 7.
+    rows = {row["class"]: row for row in block["per_class"]}
+    assert set(rows) == {"Lingcod", "Cookie star"}
+    assert rows["Cookie star"]["ap50"] == pytest.approx(0.40)
+    assert rows["Cookie star"]["support"] == 7
+    assert rows["Lingcod"]["recall"] == pytest.approx(0.80)
+
+
+# test_an_epoch_without_a_validator_sends_no_species()
+# The control: a trainer with nothing scored sends no empty block.
+# Inputs: none.
+# Output: pytest pass/fail result.
+def test_an_epoch_without_a_validator_sends_no_species() -> None:
+
+    reported = training_module._epoch_metrics(a_trainer_at_epoch_end(metrics={"metrics/mAP50(B)": 0.5}))
+
+    assert "metric_families" not in reported
+
+
 # test_the_matrix_axes_carry_the_full_vocabulary()
 # Verifies the correction that this artifact shape exists for.
 # Inputs: none.

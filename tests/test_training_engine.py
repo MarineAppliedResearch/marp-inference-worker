@@ -12,6 +12,9 @@
 # .marp/verification.md. Pretending otherwise with a mocked trainer would assert
 # that our own fake was called.
 
+# json reads back the reports a run publishes.
+import json
+
 # pytest provides raises and monkeypatch.
 import pytest
 
@@ -26,6 +29,9 @@ import time
 
 # Path builds the fixture dataset and weights.
 from pathlib import Path
+
+# Any types the published-artifact record.
+from typing import Any
 
 # The engine under test, and the refusal it raises.
 from marp_inference_worker.engines.base_engine import JobUnrunnable
@@ -2817,3 +2823,197 @@ def test_a_real_truncated_checkpoint_is_refused_by_the_real_loader(tmp_path) -> 
     torn.write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
     with pytest.raises(ValueError, match="could not be read"):
         training_module._resumable_epoch(torn)
+
+
+# HeldOutContext
+# A run context that keeps every artifact it was handed, with JSON reports read back.
+class HeldOutContext(RunContext):
+
+    def __init__(self, checkpoint_dir) -> None:
+
+        super().__init__(checkpoint_dir)
+        self.published: dict[str, Any] = {}
+        self.warnings: list[str] = []
+
+    def publish_artifact(self, path, kind) -> str:
+        path = Path(path)
+        # Read now: a later report written to the same file would change it.
+        self.published[kind] = json.loads(path.read_text(encoding="utf-8")) if path.suffix == ".json" else path
+        return "0" * 64
+
+    def log(self, message, level="info") -> None:
+        super().log(message, level)
+        if level == "warning":
+            self.warnings.append(message)
+
+    # A stop here is a cancel, not a hand-back.
+    def yield_requested(self) -> bool:
+        return False
+
+
+# a_held_out_run()
+# Installs an Ultralytics stand-in that trains, validates, and can score a test split.
+# Inputs: monkeypatch, tmp_path, whether the dataset names a test split, whether it
+#   has images, and an optional failure for the test pass to raise.
+# Output: (the spec, the recorded val() calls).
+#
+# Training writes best.pt and fires the two callbacks that matter here: on_train_start
+# with the size the trainer ran at, and on_train_end with a finished validation. The
+# model YOLO() hands back for best.pt is the scorer, which records its arguments and
+# hands its validator to on_val_end the way Ultralytics does.
+def a_held_out_run(monkeypatch, tmp_path, test_split=True, test_images=True, scoring_fails=None):
+
+    spec = a_runnable_spec(tmp_path, epochs=3)
+    data_yaml = Path(spec["params"]["data_yaml"])
+    test_dir = data_yaml.parent / "test" / "images"
+    test_dir.mkdir(parents=True)
+    if test_images:
+        (test_dir / "frame-0001.jpg").write_bytes(b"jpeg")
+    if test_split:
+        # Absolute, as the fetch leaves it.
+        data_yaml.write_text(
+            data_yaml.read_text(encoding="utf-8") + f"test: {test_dir.as_posix()}\n", encoding="utf-8"
+        )
+
+    val_calls: list[dict] = []
+
+    class Trainer(StubTrainedModel):
+
+        def train(self, **kwargs) -> None:
+            self.train_kwargs = kwargs
+            weights = Path(kwargs["project"]) / kwargs["name"] / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            (weights / "best.pt").write_bytes(b"best")
+            started = FakeTrainer(0, {})
+            started.args = types.SimpleNamespace(imgsz=960, batch=5)
+            self.callbacks["on_train_start"](started)
+            self.callbacks["on_train_end"](a_finished_trainer())
+
+    class Scorer:
+
+        task = "detect"
+
+        def __init__(self) -> None:
+            self.callbacks: dict = {}
+
+        def add_callback(self, event, handler) -> None:
+            self.callbacks[event] = handler
+
+        def val(self, **kwargs):
+            val_calls.append(kwargs)
+            if scoring_fails is not None:
+                raise scoring_fails
+            self.callbacks["on_val_end"](a_finished_trainer().validator)
+
+    trainer = Trainer(None)
+    module = types.ModuleType("ultralytics")
+    module.YOLO = lambda weights: Scorer() if Path(str(weights)).name == "best.pt" else trainer
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+
+    return spec, val_calls
+
+
+# test_the_held_out_test_split_is_scored_on_its_own_role()
+# Verifies R4: best.pt is scored on `test` and published beside, not over, the val report.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# MARP_API#268: the test split was built and never scored, so a run was judged only on
+# dives it shared with training. The runner keeps one artifact per role and MARP reads
+# one `final_metrics` per attempt, so the test score has a role of its own (A7).
+def test_the_held_out_test_split_is_scored_on_its_own_role(tmp_path, monkeypatch) -> None:
+
+    spec, val_calls = a_held_out_run(monkeypatch, tmp_path)
+    ctx = HeldOutContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, spec)
+
+    # One pass, on the published weights, at the size and batch the trainer ran at.
+    assert len(val_calls) == 1
+    call = val_calls[0]
+    assert call["split"] == "test"
+    assert call["data"] == spec["params"]["data_yaml"]
+    assert call["imgsz"] == 960
+    assert call["batch"] == 5
+    assert Path(call["project"]) == ctx.checkpoint_dir / "train"
+
+    # Both reports, each saying which split it scored, in the same shape.
+    validation = ctx.published["final_metrics"]
+    held_out = ctx.published["final_metrics_test"]
+    assert validation["split"] == "val"
+    assert held_out["split"] == "test"
+    assert held_out["task"] == "detect"
+    assert set(held_out) == set(validation)
+    assert held_out["metrics"][0]["per_class"][0]["class"] == "Lingcod"
+    assert held_out["confusion_matrix"]["classes"] == ["Lingcod", "Rockfish", "Cookie star"]
+
+    # And the weights MARP registers are still published.
+    assert "weights" in ctx.published
+
+
+# test_a_dataset_without_a_test_split_is_not_scored()
+# Verifies no test report, and a line saying so, when there is nothing to score.
+# Inputs: tmp_path, monkeypatch, and which way the split is missing.
+# Output: pytest pass/fail result.
+@pytest.mark.parametrize("test_split, test_images", [(False, True), (True, False)])
+def test_a_dataset_without_a_test_split_is_not_scored(tmp_path, monkeypatch, test_split, test_images) -> None:
+
+    spec, val_calls = a_held_out_run(monkeypatch, tmp_path, test_split=test_split, test_images=test_images)
+    ctx = HeldOutContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, spec)
+
+    assert val_calls == []
+    assert "final_metrics_test" not in ctx.published
+    assert "final_metrics" in ctx.published
+    assert any("no test split" in line for line in ctx.logs)
+
+
+# test_a_failed_test_score_costs_neither_the_job_nor_the_validation_report()
+# Verifies a fault while scoring the test split is a warning and nothing more.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_failed_test_score_costs_neither_the_job_nor_the_validation_report(tmp_path, monkeypatch) -> None:
+
+    spec, val_calls = a_held_out_run(monkeypatch, tmp_path, scoring_fails=RuntimeError("CUDA out of memory"))
+    ctx = HeldOutContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    summary = TrainingEngine().run(ctx, spec)
+
+    assert len(val_calls) == 1
+    assert summary["weights"] is not None
+    assert ctx.published["final_metrics"]["split"] == "val"
+    assert "final_metrics_test" not in ctx.published
+    assert any("CUDA out of memory" in line for line in ctx.warnings)
+
+
+# test_a_stopped_run_is_not_scored_on_the_test_split()
+# Verifies a run the operator stopped publishes its best weights and scores nothing more.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# The stop is still in force when training unwinds; a test pass would hold the GPU
+# past it and past the runner's grace, which kills the child and loses its summary.
+def test_a_stopped_run_is_not_scored_on_the_test_split(tmp_path, monkeypatch) -> None:
+
+    spec, val_calls = a_held_out_run(monkeypatch, tmp_path)
+
+    class StoppedWithBest(StubTrainedModel):
+        def train(self, **kwargs) -> None:
+            weights = Path(kwargs["project"]) / kwargs["name"] / "weights"
+            weights.mkdir(parents=True, exist_ok=True)
+            (weights / "best.pt").write_bytes(b"best")
+            raise training_module._StopTraining()
+
+    stopped = StoppedWithBest(None)
+    sys.modules["ultralytics"].YOLO = lambda weights: stopped
+
+    ctx = HeldOutContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    summary = TrainingEngine().run(ctx, spec)
+
+    assert summary["stopped_early"] is True
+    assert "weights" in ctx.published
+    assert val_calls == []
+    assert "final_metrics_test" not in ctx.published
+    assert any("was stopped" in line for line in ctx.logs)

@@ -669,7 +669,8 @@ def test_a_broken_resolved_report_does_not_kill_the_run(tmp_path) -> None:
 # build_optimizer on a toy torch model: no dataset, no GPU, no training.
 def test_the_reader_works_against_a_real_ultralytics_optimizer() -> None:
 
-    torch = pytest.importorskip("torch")
+    # A hard dependency of the worker: missing, this must fail rather than skip.
+    import torch
     pytest.importorskip("ultralytics")
 
     from torch import nn, optim
@@ -2674,3 +2675,145 @@ def test_a_stop_is_honoured_between_batches(tmp_path) -> None:
 
     with pytest.raises(training_module._StopTraining):
         state.on_batch_end(a_training_trainer())
+
+
+# a_checkpoint_loader()
+# Stands in for Ultralytics' checkpoint loader with what each path holds.
+# Inputs: monkeypatch, and a mapping of path to checkpoint (or an exception to raise).
+# Output: none.
+def a_checkpoint_loader(monkeypatch, contents: dict) -> None:
+
+    def _load(path):
+        held = contents[str(path)]
+        if isinstance(held, Exception):
+            raise held
+        return held
+
+    monkeypatch.setattr(training_module, "_load_checkpoint", _load)
+
+
+# A checkpoint part way through a 30-epoch run, after `finished` epochs.
+def a_part_way_checkpoint(finished: int) -> dict:
+
+    return {"epoch": finished - 1, "optimizer": {"state": {}}, "train_args": {"epochs": 30}}
+
+
+# test_a_crashed_run_carries_on_from_the_checkpoint_it_left_here()
+# Verifies R3 and R4 through run(): a local last.pt is resumed, ahead of the ResumeRef.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# #91: a Windows restart stopped a 30-epoch run after 21 epochs. Its last.pt was
+# complete in the attempt's folder, and the next attempt began again at epoch 1.
+def test_a_crashed_run_carries_on_from_the_checkpoint_it_left_here(tmp_path, monkeypatch) -> None:
+
+    model = a_stubbed_ultralytics(monkeypatch)
+    local = tmp_path / "282" / "last.pt"
+    handed_back = tmp_path / "resume.pt"
+    a_checkpoint_loader(monkeypatch, {str(local): a_part_way_checkpoint(21)})
+
+    spec = a_runnable_spec(
+        tmp_path, epochs=30, local_checkpoints=[str(local)], resume_checkpoint=str(handed_back)
+    )
+    ctx = RunContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, spec)
+
+    assert model.weights_path == str(local)
+    assert model.train_kwargs["resume"] is True
+    assert model.train_kwargs["save_dir"] == str(ctx.checkpoint_dir / "train" / "run")
+    assert any("after epoch 21" in line for line in ctx.logs)
+
+    # A worker key, not a submitter setting MARP should hear was ignored.
+    _engine, _reported, ignored = ctx.settings_reports[0]
+    assert "local_checkpoints" not in ignored
+
+    # The reports carry on from there, through the callback run() attached.
+    trainer = FakeTrainer(epoch=21, metrics={})
+    trainer.start_epoch = 21
+    model.callbacks["on_train_start"](trainer)
+    assert ctx.progress[-1] == (21, 30, "epochs", "training")
+
+
+# test_a_checkpoint_the_crash_spoilt_is_passed_over()
+# Verifies R3: damaged, finished and exhausted checkpoints are skipped, in order.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_checkpoint_the_crash_spoilt_is_passed_over(tmp_path, monkeypatch) -> None:
+
+    model = a_stubbed_ultralytics(monkeypatch)
+    torn = tmp_path / "torn.pt"
+    finished = tmp_path / "finished.pt"
+    at_end = tmp_path / "at-end.pt"
+    usable = tmp_path / "usable.pt"
+    a_checkpoint_loader(monkeypatch, {
+        str(torn): RuntimeError("PytorchStreamReader failed finding central directory"),
+        str(finished): {"epoch": -1, "optimizer": None, "train_args": {"epochs": 30}},
+        str(at_end): a_part_way_checkpoint(30),
+        str(usable): a_part_way_checkpoint(12),
+    })
+
+    spec = a_runnable_spec(
+        tmp_path, epochs=30, local_checkpoints=[str(torn), str(finished), str(at_end), str(usable)]
+    )
+    ctx = RunContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, spec)
+
+    assert model.weights_path == str(usable)
+    assert sum("not resuming from" in line for line in ctx.logs) == 3
+
+
+# test_with_no_usable_checkpoint_a_run_starts_as_it_did_before()
+# Verifies R3 and R6: nothing usable falls back to the ResumeRef, then to the weights.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+@pytest.mark.parametrize("handed_back", [True, False])
+def test_with_no_usable_checkpoint_a_run_starts_as_it_did_before(tmp_path, monkeypatch, handed_back) -> None:
+
+    model = a_stubbed_ultralytics(monkeypatch)
+    torn = tmp_path / "torn.pt"
+    a_checkpoint_loader(monkeypatch, {str(torn): EOFError("Ran out of input")})
+
+    params = {"epochs": 30, "local_checkpoints": [str(torn)]}
+    if handed_back:
+        params["resume_checkpoint"] = str(tmp_path / "resume.pt")
+    spec = a_runnable_spec(tmp_path, **params)
+
+    ctx = RunContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, spec)
+
+    if handed_back:
+        assert model.weights_path == str(tmp_path / "resume.pt")
+        assert model.train_kwargs["resume"] is True
+    else:
+        assert model.weights_path == spec["params"]["model_path"]
+        assert "resume" not in model.train_kwargs
+        assert model.train_kwargs["epochs"] == 30
+
+
+# test_a_real_truncated_checkpoint_is_refused_by_the_real_loader()
+# Verifies A1's "complete" half against real files and Ultralytics' own loader.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+#
+# The stand-in loader above cannot say whether a torn last.pt really fails to load.
+# This writes one with torch, as Ultralytics does, and cuts it short the way a crash
+# during the save would.
+def test_a_real_truncated_checkpoint_is_refused_by_the_real_loader(tmp_path) -> None:
+
+    # A hard dependency of the worker: missing, this must fail rather than skip.
+    import torch
+
+    whole = tmp_path / "last.pt"
+    torch.save(
+        {"epoch": 20, "optimizer": {"state": {}}, "train_args": {"epochs": 30}, "ema": None},
+        whole,
+    )
+    assert training_module._resumable_epoch(whole) == 21
+
+    torn = tmp_path / "torn.pt"
+    torn.write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
+    with pytest.raises(ValueError, match="could not be read"):
+        training_module._resumable_epoch(torn)

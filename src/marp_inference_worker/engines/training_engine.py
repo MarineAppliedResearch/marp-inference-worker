@@ -1153,7 +1153,14 @@ class TrainingEngine(BaseEngine):
         # done before a pause. Ultralytics resumes from the checkpoint's own settings
         # and epoch; the data path is swapped for this machine's when the old one is
         # not here, and `save_dir` puts the run in this attempt's folder.
-        resume_from = params.get("resume_checkpoint")
+        #
+        # **A run stopped by a crash or a restart carries on as well** (#91): an
+        # earlier attempt's last.pt on this machine, when one is usable, is further
+        # on than the ResumeRef it started from, so it is tried first.
+        resume_from = (
+            _first_resumable(ctx, params.get("local_checkpoints") or [])
+            or params.get("resume_checkpoint")
+        )
         model = YOLO(str(resume_from or weights_in))
 
         # What this run writes, inside the attempt's own directory so two jobs
@@ -1266,6 +1273,7 @@ class TrainingEngine(BaseEngine):
             if name.startswith("_") or name in {
                 "data_yaml", "model_path", "model_sha256", "model_class_names",
                 "device", "slot_index", "slot_count", "dataset_path", "resume_checkpoint",
+                "local_checkpoints",
             }:
                 continue
 
@@ -1352,6 +1360,76 @@ def _publish_resume_checkpoint(ctx: JobContext, run_root: Path, state: "_RunStat
 
 class _StopTraining(RuntimeError):
     pass
+
+
+# _load_checkpoint()
+# Opens a checkpoint the way Ultralytics' own resume will.
+# Inputs: the checkpoint path.
+# Output: the checkpoint mapping. Raises when the file cannot be read.
+# Its own function so a test can stand in for Ultralytics without a real checkpoint.
+def _load_checkpoint(path: Path) -> Mapping[str, Any]:
+
+    # Ultralytics' loader, not torch.load: it maps the module renames older
+    # checkpoints carry, so a file it can resume from is never refused here.
+    from ultralytics.nn.tasks import torch_safe_load
+
+    checkpoint, _ = torch_safe_load(str(path))
+    return checkpoint
+
+
+# _resumable_epoch()
+# Says how far a local checkpoint's run got, or why it cannot be resumed.
+# Inputs: the checkpoint path.
+# Output: the last finished epoch, one-based. Raises ValueError with the reason otherwise.
+#
+# Three things a crash can leave that Ultralytics would refuse or fail on part way:
+# a last.pt cut short by the crash (it is written in one go, not atomically), one from
+# a run that had already finished (optimizer stripped, epoch -1), and one at its end.
+def _resumable_epoch(path: Path) -> int:
+
+    try:
+        checkpoint = _load_checkpoint(path)
+    except Exception as error:
+        raise ValueError(f"it could not be read ({type(error).__name__}: {error})") from error
+
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError("it is not a training checkpoint")
+
+    # Zero-based in the file: the epoch that had just finished when it was saved.
+    epoch = checkpoint.get("epoch")
+    epoch = -1 if epoch is None else int(epoch)
+    epochs = int((checkpoint.get("train_args") or {}).get("epochs") or 0)
+
+    if checkpoint.get("optimizer") is None or epoch < 0:
+        raise ValueError("its run had already finished")
+
+    # The same test Ultralytics applies before resuming: an epoch must be left to do.
+    if epoch + 1 >= epochs:
+        raise ValueError(f"it is at the end of its {epochs} epochs")
+
+    return epoch + 1
+
+
+# _first_resumable()
+# Picks the first local checkpoint a run can carry on from (#91).
+# Inputs: the job context, and checkpoint paths newest first.
+# Output: the path to resume from, or None when none is usable.
+# A checkpoint that cannot be used is a warning, never a failure: the run then
+# starts the way it would have before, from the ResumeRef or the start.
+def _first_resumable(ctx: JobContext, candidates: list[Any]) -> str | None:
+
+    for candidate in candidates:
+        path = Path(str(candidate))
+        try:
+            epoch = _resumable_epoch(path)
+        except ValueError as reason:
+            ctx.log(f"not resuming from {path}: {reason}", level="warning")
+            continue
+
+        ctx.log(f"found this job's checkpoint from an earlier attempt on this machine, after epoch {epoch}: {path}")
+        return str(path)
+
+    return None
 
 
 # _RunState

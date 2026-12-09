@@ -36,6 +36,9 @@ from .worker_state import worker_version
 # Path types the state and workspace directories.
 from pathlib import Path
 
+# SimpleNamespace names an earlier attempt's workspace for _discard_workspace() (#91).
+from types import SimpleNamespace
+
 # Any types the specs and payloads.
 from typing import Any
 
@@ -57,6 +60,9 @@ from marp_inference_worker.jobs.job_process import JobProcess
 
 # The job spec schema, and how a heartbeat action is read.
 from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
+
+# What a crashed training attempt left on this machine to resume from (#91).
+from marp_inference_worker.jobs import local_checkpoint
 from marp_inference_worker.installation.platform_info import current_platform, installed_compute_runtime
 
 # Model caching, which verifies the artifact hash before use.
@@ -405,6 +411,10 @@ class JobRunner:
         # it again. That is how an operator stop lost its work for weeks.
         self._unreported: list[dict[str, Any]] = []
 
+        # The attempts the last run left unfinished, as `report_lost_job()` found
+        # them. The start-up sweep keeps their training checkpoints (#91).
+        self._lost_attempt_ids: set[str] = set()
+
         # The object the FastAPI app reads for /status and writes for pause.
         self._state = worker_state
         self._state.set_screen_mode(screen_mode)
@@ -616,6 +626,14 @@ class JobRunner:
         except Exception:
             self._inflight_path.unlink(missing_ok=True)
             return
+
+        # Remembered for the sweep that follows, which must not delete a
+        # checkpoint the same job could resume from when it comes back (#91).
+        self._lost_attempt_ids = {
+            str(attempt["attempt_id"])
+            for attempt in record.get("attempts", [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") is not None
+        }
 
         # Report each attempt the record knew about.
         for attempt in record.get("attempts", []):
@@ -1390,6 +1408,19 @@ class JobRunner:
             )
             params["resume_checkpoint"] = resumed["artifact_path"]
 
+        # **A run stopped by a crash or a restart carries on too** (#91). Nothing
+        # was uploaded, so the only copy is the last.pt an earlier attempt of the
+        # same run left here. Offered newest first; the engine opens them and
+        # falls back to the ResumeRef above when none is usable.
+        local = local_checkpoint.find_local_checkpoints(
+            self._workspace_root,
+            envelope.attempt_id,
+            envelope.job_id,
+            envelope.spec.model_dump(mode="json"),
+        )
+        if local:
+            params["local_checkpoints"] = [str(path) for path in local]
+
         # A training job names a dataset instead of a video. Only the locator is
         # resolved here; the bytes are fetched by the child, because a dataset is
         # gigabytes and this method runs on the loop that heartbeats every job on
@@ -1811,6 +1842,12 @@ class JobRunner:
         if reported:
             self._discard_workspace(job)
 
+            # The run's earlier checkpoints go too, once it has ended for good (#91).
+            # Not on a hand-back: one that yielded before its first epoch uploaded
+            # nothing, so the earlier last.pt is still the furthest the run has got.
+            if outcome != "yielded":
+                self._discard_resumed_from(job)
+
 
     # _discard_workspace()
     # Removes a finished attempt's workspace.
@@ -1847,6 +1884,28 @@ class JobRunner:
         except OSError as error:
             self._state.note(f"could not remove the workspace for {job.attempt_id}: {error}")
 
+    # _discard_resumed_from()
+    # Removes the workspaces whose checkpoints an ended attempt was offered (#91).
+    # Inputs: the job whose result MARP has accepted.
+    # Output: none.
+    #
+    # So a checkpoint that breaks the run costs one attempt rather than every one
+    # left -- the rule MARP applies to the checkpoints it hands out -- and a job
+    # that has finished does not leave a gigabyte behind until the next start.
+    def _discard_resumed_from(self, job: JobProcess) -> None:
+
+        offered = (job.spec.get("params") or {}).get("local_checkpoints") or []
+
+        # A workspace whose result is still owed keeps what it holds (#65 R5).
+        owed = {str(entry.get("attempt_id")) for entry in self._unreported}
+
+        for checkpoint in offered:
+            # last.pt -> weights -> run -> train -> work -> the attempt's workspace.
+            workspace = Path(checkpoint).parents[4]
+            if workspace.name in owed or not workspace.is_dir():
+                continue
+            self._discard_workspace(SimpleNamespace(workspace=workspace, attempt_id=workspace.name))
+
     # _prune_workspaces()
     # Removes job workspaces left by previous runs.
     # Inputs: none.
@@ -1868,8 +1927,11 @@ class JobRunner:
         removed = 0
         failed = 0
 
+        # A lost training's checkpoint stays, for when its job is leased here again (#91).
+        keep = local_checkpoint.workspaces_to_keep(self._workspace_root, self._lost_attempt_ids)
+
         for workspace in self._workspace_root.iterdir():
-            if not workspace.is_dir():
+            if not workspace.is_dir() or workspace in keep:
                 continue
             try:
                 shutil.rmtree(workspace, ignore_errors=False)
@@ -1879,6 +1941,9 @@ class JobRunner:
 
         if removed:
             self._state.note(f"removed {removed} leftover job workspace(s)")
+
+        if keep:
+            self._state.note(f"kept {len(keep)} job workspace(s) holding a training checkpoint to resume from")
 
         if failed:
             self._state.note_error(f"could not remove {failed} leftover job workspace(s)")

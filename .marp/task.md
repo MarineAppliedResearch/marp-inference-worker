@@ -1,7 +1,7 @@
 ---
 task: MarineAppliedResearch/marp-inference-worker#91
 repos: [marp-inference-worker]
-status: implementing
+status: verifying
 needs: []
 ---
 
@@ -132,5 +132,5 @@ See `.marp/verification.md`.
 
 ## Status
 
-- **Gate:** implementing
-- **Notes:** no assumption is blocking; all seven carry a recommendation for the human.
+- **Gate:** verifying
+- **Notes:** implemented; targeted tests green (see verification.md). No assumption is blocking; all seven carry a recommendation for the human. Not run on a GPU.

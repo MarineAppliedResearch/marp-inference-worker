@@ -2731,6 +2731,56 @@ def test_a_lost_trainings_checkpoint_survives_the_start(tmp_path: Path) -> None:
     assert coordinator.results[0]["attempt_id"] == "282"
 
 
+# test_a_start_before_marp_is_up_waits_for_it(tmp_path, monkeypatch)
+# Verifies the 2026-12-10 reboot: MARP was unreachable when the worker started.
+# Inputs: pytest temporary directory and monkeypatch.
+# Output: pytest pass/fail result.
+# The enrolment failure used to end the job thread silently; the worker then
+# sat idle and never took its crashed training back.
+def test_a_start_before_marp_is_up_waits_for_it(tmp_path: Path, monkeypatch) -> None:
+
+    from marp_inference_worker.jobs import runner as runner_module
+
+    # No real waiting between tries.
+    monkeypatch.setattr(runner_module, "_ERROR_BACKOFF_S", 0.0)
+
+    state_dir = tmp_path / "state"
+    spec = _job_for(tmp_path, "282")["spec"]
+    kept = _a_crashed_attempt(state_dir, "282", "467", spec)
+    (state_dir / "in-flight.json").write_text(
+        json.dumps({"attempts": [{"attempt_id": "282", "worker_id": "worker-for-test", "lease_epoch": 1}]}),
+        encoding="utf-8",
+    )
+
+    coordinator = FakeCoordinator()
+    runner, state = _runner(coordinator, tmp_path)
+    runner._check_for_update = lambda force=False: None
+
+    # MARP refuses the first two enrolments, as it does while it is still down.
+    real_enrol = coordinator.enrol
+    tries: list[str] = []
+
+    def enrol_once_marp_is_up(*args, **kwargs):
+
+        tries.append("try")
+        if len(tries) <= 2:
+            raise CoordinatorError("/workers/enrol could not be reached: ConnectError")
+        errors.append(state.describe()["last_error"])
+        runner._should_exit = True
+        return real_enrol(*args, **kwargs)
+
+    errors: list[str | None] = []
+    coordinator.enrol = enrol_once_marp_is_up
+
+    runner.run_forever()
+
+    assert len(tries) == 3, "the worker gave up instead of waiting for MARP"
+    assert errors and "waiting for MARP" in str(errors[0]), "the wait was not shown in status"
+    assert runner.identity.worker_id, "never enrolled"
+    assert coordinator.results and coordinator.results[0]["attempt_id"] == "282", "the lost job was never reported"
+    assert kept.is_file(), "the crashed training's checkpoint was swept away"
+
+
 # test_the_job_back_is_offered_its_checkpoint_and_tidies_it_after(tmp_path)
 # Verifies R2 and R5 through a real child: the lease finds it, and an ended run removes it.
 # Inputs: pytest temporary directory.

@@ -841,17 +841,26 @@ def _evaluated_split(trainer: Any) -> str | None:
 # matrix that cannot be read still leaves the per-class rows, and the reverse.
 def _final_metrics_report(trainer: Any) -> dict[str, Any] | None:
 
-    validator = getattr(trainer, "validator", None)
+    task = getattr(getattr(trainer, "args", None), "task", None)
+    return _scored_report(getattr(trainer, "validator", None), task, _evaluated_split(trainer))
+
+
+# _scored_report()
+# One validation pass, as the report MARP stores per split.
+# Inputs: the validator after it ran, the task, and the split it scored.
+# Output: the report, or None when there is nothing worth sending.
+# Shared by the end-of-run validation and the held-out test score, so the two
+# reports cannot drift apart in shape (MARP_API#268 R4).
+def _scored_report(validator: Any, task: Any, split: str | None) -> dict[str, Any] | None:
+
     if validator is None:
         return None
 
     report: dict[str, Any] = {"schema": 1}
 
-    task = getattr(getattr(trainer, "args", None), "task", None)
     if task:
         report["task"] = str(task)
 
-    split = _evaluated_split(trainer)
     if split:
         report["split"] = split
 
@@ -1039,6 +1048,136 @@ def _dataset_root(data_path: Path) -> Path:
     return data_path.parent if data_path.is_file() else data_path
 
 
+# The artifact role the held-out test score is published under (MARP_API#268 A7).
+# Its own role, not a second `final_metrics`: the runner keeps one artifact per
+# role, and MARP ingests one `final_metrics` per attempt, so a second one under
+# the same role would replace the validation report or be ignored.
+_TEST_METRICS_ROLE = "final_metrics_test"
+
+
+# What counts as an image when deciding whether a test split has anything in it.
+# Ultralytics' own list is longer; these are the formats MARP's builder writes and
+# the common ones a hand-built dataset would carry.
+_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+# _test_split_images()
+# The directory a detection dataset names as its `test` split, if it has images.
+# Inputs: the data.yaml this run trained from.
+# Output: the directory, or None when there is no test split or it is empty.
+#
+# Read line by line, the way `training/dataset.py` rewrites the file: MARP writes
+# `test: test/images` only when the build has a test split, and the fetch makes it
+# absolute. A relative one is resolved against the yaml, as a fallback.
+def _test_split_images(data_yaml: Path) -> Path | None:
+
+    try:
+        lines = data_yaml.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+
+    for line in lines:
+        key, _, value = line.partition(":")
+        if key.strip() != "test" or not value.strip():
+            continue
+
+        directory = Path(value.strip())
+        if not directory.is_absolute():
+            directory = data_yaml.parent / directory
+
+        # An empty test split would read as a score of nothing, so it is no split.
+        try:
+            has_images = directory.is_dir() and any(
+                entry.suffix.lower() in _IMAGE_SUFFIXES for entry in directory.iterdir()
+            )
+        except OSError:
+            has_images = False
+        return directory if has_images else None
+
+    return None
+
+
+# _score_test_split()
+# Scores the published weights on the held-out test split and publishes it (MARP_API#268 R4).
+# Inputs: the job context, the run state, the weights, the data.yaml, the device,
+#   the run root, and the image size and batch the run trained at.
+# Output: none. Nothing here may fail the job: the weights and the validation
+#   report are already out, so every failure is a warning.
+#
+# A fresh model rather than the trained one, so the training callbacks -- live
+# samples, phase markers, the per-epoch report -- do not fire for this pass.
+def _score_test_split(
+    ctx: JobContext,
+    state: "_RunState",
+    weights: Path,
+    data_yaml: Path,
+    device: str,
+    run_root: Path,
+    imgsz: Any,
+    batch: Any,
+) -> None:
+
+    images = _test_split_images(data_yaml)
+    if images is None:
+        ctx.log("this dataset has no test split with images in it; the held-out score was not measured")
+        return
+
+    try:
+        from ultralytics import YOLO
+
+        model = YOLO(str(weights))
+
+        # The validator is only reachable through a callback; its confusion
+        # matrix is part of the report, as it is for the validation one.
+        validators: list[Any] = []
+        model.add_callback("on_val_end", validators.append)
+
+        # A stop that arrives while this runs is honoured at the next batch.
+        def _stop_if_asked(_validator: Any) -> None:
+
+            if ctx.should_stop():
+                raise _StopTraining()
+
+        model.add_callback("on_val_batch_end", _stop_if_asked)
+
+        arguments: dict[str, Any] = {
+            "data": str(data_yaml),
+            "split": "test",
+            "imgsz": int(imgsz),
+            "device": device,
+            # Inside the attempt's own folder, never Ultralytics' runs directory.
+            "project": str(run_root),
+            "name": "test",
+            "exist_ok": True,
+            # Ultralytics fills the confusion matrix only when it plots.
+            "plots": True,
+        }
+
+        # The run's own batch, so a pass that fit in training fits here too.
+        if isinstance(batch, int) and batch > 0:
+            arguments["batch"] = batch
+
+        ctx.log(f"scoring {weights.name} on the held-out test split at {imgsz}: {images}")
+        model.val(**arguments)
+
+        report = _scored_report(
+            validators[-1] if validators else None, getattr(model, "task", None), "test"
+        )
+        if report is None:
+            ctx.log("scoring the test split measured nothing; no held-out score to publish", level="warning")
+            return
+
+        state._publish_json(report, _TEST_METRICS_ROLE)
+
+    except _StopTraining:
+        ctx.log("stop requested while scoring the test split; the held-out score was not published", level="warning")
+    except Exception as error:
+        ctx.log(
+            f"could not score the held-out test split: {type(error).__name__}: {error}",
+            level="warning",
+        )
+
+
 # TrainingEngine
 # Runs one YOLO training job and publishes the weights it produces.
 # Constructed once by the registry; every run happens in its own child process,
@@ -1153,7 +1292,14 @@ class TrainingEngine(BaseEngine):
         # done before a pause. Ultralytics resumes from the checkpoint's own settings
         # and epoch; the data path is swapped for this machine's when the old one is
         # not here, and `save_dir` puts the run in this attempt's folder.
-        resume_from = params.get("resume_checkpoint")
+        #
+        # **A run stopped by a crash or a restart carries on as well** (#91): an
+        # earlier attempt's last.pt on this machine, when one is usable, is further
+        # on than the ResumeRef it started from, so it is tried first.
+        resume_from = (
+            _first_resumable(ctx, params.get("local_checkpoints") or [])
+            or params.get("resume_checkpoint")
+        )
         model = YOLO(str(resume_from or weights_in))
 
         # What this run writes, inside the attempt's own directory so two jobs
@@ -1223,6 +1369,21 @@ class TrainingEngine(BaseEngine):
         else:
             ctx.log("training produced no best weights to publish", level="warning")
 
+        # **The held-out split, scored on exactly the weights MARP registers**
+        # (MARP_API#268 R4). Detection and segmentation only: they are the runs
+        # given a data.yaml, which is where a test split is named.
+        if published is not None and data_path.is_file():
+            if state.stopped_early:
+                # A stop is still in force, and scoring would hold the GPU past
+                # it -- and past the runner's grace before it kills the child.
+                ctx.log("the run was stopped, so the held-out test split was not scored")
+            else:
+                _score_test_split(
+                    ctx, state, best, data_path, device, run_root,
+                    state.imgsz or settings["imgsz"],
+                    state.batch or settings.get("batch"),
+                )
+
         ctx.report_progress(state.epochs_done, total_epochs, "epochs", phase="publishing")
 
         return {
@@ -1266,6 +1427,7 @@ class TrainingEngine(BaseEngine):
             if name.startswith("_") or name in {
                 "data_yaml", "model_path", "model_sha256", "model_class_names",
                 "device", "slot_index", "slot_count", "dataset_path", "resume_checkpoint",
+                "local_checkpoints",
             }:
                 continue
 
@@ -1354,6 +1516,76 @@ class _StopTraining(RuntimeError):
     pass
 
 
+# _load_checkpoint()
+# Opens a checkpoint the way Ultralytics' own resume will.
+# Inputs: the checkpoint path.
+# Output: the checkpoint mapping. Raises when the file cannot be read.
+# Its own function so a test can stand in for Ultralytics without a real checkpoint.
+def _load_checkpoint(path: Path) -> Mapping[str, Any]:
+
+    # Ultralytics' loader, not torch.load: it maps the module renames older
+    # checkpoints carry, so a file it can resume from is never refused here.
+    from ultralytics.nn.tasks import torch_safe_load
+
+    checkpoint, _ = torch_safe_load(str(path))
+    return checkpoint
+
+
+# _resumable_epoch()
+# Says how far a local checkpoint's run got, or why it cannot be resumed.
+# Inputs: the checkpoint path.
+# Output: the last finished epoch, one-based. Raises ValueError with the reason otherwise.
+#
+# Three things a crash can leave that Ultralytics would refuse or fail on part way:
+# a last.pt cut short by the crash (it is written in one go, not atomically), one from
+# a run that had already finished (optimizer stripped, epoch -1), and one at its end.
+def _resumable_epoch(path: Path) -> int:
+
+    try:
+        checkpoint = _load_checkpoint(path)
+    except Exception as error:
+        raise ValueError(f"it could not be read ({type(error).__name__}: {error})") from error
+
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError("it is not a training checkpoint")
+
+    # Zero-based in the file: the epoch that had just finished when it was saved.
+    epoch = checkpoint.get("epoch")
+    epoch = -1 if epoch is None else int(epoch)
+    epochs = int((checkpoint.get("train_args") or {}).get("epochs") or 0)
+
+    if checkpoint.get("optimizer") is None or epoch < 0:
+        raise ValueError("its run had already finished")
+
+    # The same test Ultralytics applies before resuming: an epoch must be left to do.
+    if epoch + 1 >= epochs:
+        raise ValueError(f"it is at the end of its {epochs} epochs")
+
+    return epoch + 1
+
+
+# _first_resumable()
+# Picks the first local checkpoint a run can carry on from (#91).
+# Inputs: the job context, and checkpoint paths newest first.
+# Output: the path to resume from, or None when none is usable.
+# A checkpoint that cannot be used is a warning, never a failure: the run then
+# starts the way it would have before, from the ResumeRef or the start.
+def _first_resumable(ctx: JobContext, candidates: list[Any]) -> str | None:
+
+    for candidate in candidates:
+        path = Path(str(candidate))
+        try:
+            epoch = _resumable_epoch(path)
+        except ValueError as reason:
+            ctx.log(f"not resuming from {path}: {reason}", level="warning")
+            continue
+
+        ctx.log(f"found this job's checkpoint from an earlier attempt on this machine, after epoch {epoch}: {path}")
+        return str(path)
+
+    return None
+
+
 # _RunState
 # What one training run knows about itself while it is running.
 # Separate from the engine because the callbacks need somewhere to keep count,
@@ -1410,6 +1642,12 @@ class _RunState:
         # one always reports however recently training spoke.
         self._last_val_sample_at = 0.0
         self.stopped_early = False
+
+        # The image size and batch the trainer actually ran at, read at
+        # `on_train_start`. A resumed run takes both from its checkpoint, so the
+        # job's params are only the fallback when scoring the test split.
+        self.imgsz: Any = None
+        self.batch: Any = None
         self.best_metric: float | None = None
         self.last_metrics: dict[str, Any] = {}
 
@@ -1437,6 +1675,11 @@ class _RunState:
             self.epochs_done = start
             self._ctx.report_progress(start, self._total, "epochs", phase="training")
             self._ctx.log(f"resumed after epoch {start} of {self._total}")
+
+        # Kept for the held-out test score, which must run at the same size.
+        args = getattr(trainer, "args", None)
+        self.imgsz = getattr(args, "imgsz", None)
+        self.batch = getattr(args, "batch", None)
 
         # Bookkeeping must never cost a volunteer's GPU run. Same rule as the
         # first report: a fault building the record is a warning, not a failure.

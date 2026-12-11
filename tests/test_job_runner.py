@@ -2678,3 +2678,117 @@ def test_a_job_taken_back_while_its_model_downloads_never_starts(tmp_path: Path,
     # A hand-back is reported as one, a cancel as cancelled; an abandoned lease is
     # MARP's already and is not reported at all.
     assert [result["outcome"] for result in coordinator.results] == ([outcome] if outcome else [])
+
+
+# _a_crashed_attempt()
+# Builds the workspace a training attempt leaves when the machine restarts under it (#91).
+# Inputs: the state directory, attempt id, job id, and the spec it was running.
+# Output: the path to the last.pt it left.
+def _a_crashed_attempt(state_dir: Path, attempt_id: str, job_id: str, spec: dict[str, Any]) -> Path:
+
+    workspace = state_dir / "jobs" / attempt_id
+    stored = json.loads(json.dumps(spec))
+    stored["params"] = {**stored.get("params", {}), "_job_id": job_id, "_attempt_id": attempt_id}
+
+    weights = workspace / "work" / "train" / "run" / "weights"
+    weights.mkdir(parents=True)
+    (workspace / "envelope.json").write_text(
+        json.dumps({"attempt_id": attempt_id, "spec": stored}), encoding="utf-8"
+    )
+    (weights / "last.pt").write_bytes(b"21 epochs of training")
+    return weights / "last.pt"
+
+
+# test_a_lost_trainings_checkpoint_survives_the_start(tmp_path)
+# Verifies R1 through the real start sequence: the lost job's checkpoint is kept, nothing else.
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+#
+# #91: the sweep that tidies `jobs/` at start (#65 R6) deleted the only copy of a run
+# a Windows restart had stopped after 21 epochs, before anything could resume from it.
+def test_a_lost_trainings_checkpoint_survives_the_start(tmp_path: Path) -> None:
+
+    state_dir = tmp_path / "state"
+    spec = _job_for(tmp_path, "282")["spec"]
+    kept = _a_crashed_attempt(state_dir, "282", "467", spec)
+    other_job = _a_crashed_attempt(state_dir, "250", "400", spec)
+    (state_dir / "jobs" / "251").mkdir()
+
+    (state_dir / "in-flight.json").write_text(
+        json.dumps({"attempts": [{"attempt_id": "282", "worker_id": "worker-for-test", "lease_epoch": 1}]}),
+        encoding="utf-8",
+    )
+
+    coordinator = FakeCoordinator()
+    runner, state = _runner(coordinator, tmp_path)
+    runner._check_for_update = lambda force=False: None
+    runner._should_exit = True
+    runner.run_forever()
+
+    assert kept.is_file(), "the lost training's checkpoint was swept away"
+    assert not other_job.exists(), "a checkpoint of a job that was not lost was kept"
+    assert sorted(p.name for p in (state_dir / "jobs").iterdir()) == ["282"]
+    assert coordinator.results[0]["attempt_id"] == "282"
+
+
+# test_the_job_back_is_offered_its_checkpoint_and_tidies_it_after(tmp_path)
+# Verifies R2 and R5 through a real child: the lease finds it, and an ended run removes it.
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+def test_the_job_back_is_offered_its_checkpoint_and_tidies_it_after(tmp_path: Path) -> None:
+
+    offer = _job_for(tmp_path, "290")
+    offer["job_id"] = "467"
+    left = _a_crashed_attempt(tmp_path / "state", "282", "467", offer["spec"])
+
+    coordinator = FakeCoordinator(offers=[offer])
+    runner, _ = _runner(coordinator, tmp_path)
+    runner.ensure_enrolled()
+
+    assert runner._poll_once() is True
+    assert runner._jobs_by_slot[0].spec["params"]["local_checkpoints"] == [str(left)]
+
+    assert _wait_until(runner, lambda: len(coordinator.results) == 1), "job never reported"
+    assert coordinator.results[0]["outcome"] == "succeeded"
+    assert not left.parents[4].exists(), "a finished job left its earlier checkpoint behind"
+
+
+# test_a_hand_back_keeps_the_checkpoint_it_was_offered(tmp_path)
+# Verifies R5's exception: a yield may have uploaded nothing, so the earlier last.pt stays.
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+def test_a_hand_back_keeps_the_checkpoint_it_was_offered(tmp_path: Path) -> None:
+
+    offer = _job_for(tmp_path, "290", frames=400, frame_delay_s=0.05)
+    offer["job_id"] = "467"
+    left = _a_crashed_attempt(tmp_path / "state", "282", "467", offer["spec"])
+
+    coordinator = FakeCoordinator(offers=[offer])
+    coordinator.heartbeat_action = lambda count: "continue" if count < 2 else "yield"
+    runner, _ = _runner(coordinator, tmp_path)
+    runner.ensure_enrolled()
+
+    assert runner._poll_once() is True
+    assert _wait_until(runner, lambda: bool(coordinator.results))
+
+    assert coordinator.results[0]["outcome"] == "yielded"
+    assert left.is_file(), "a hand-back removed the furthest checkpoint the run had"
+
+
+# test_a_different_job_is_not_offered_the_checkpoint(tmp_path)
+# Verifies R2 and R6: a lease for another job gets no local checkpoint.
+# Inputs: pytest temporary directory, monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_different_job_is_not_offered_the_checkpoint(tmp_path: Path) -> None:
+
+    offer = _job_for(tmp_path, "290")
+    offer["job_id"] = "468"
+    left = _a_crashed_attempt(tmp_path / "state", "282", "467", offer["spec"])
+
+    from marp_inference_worker.jobs.job_spec import AttemptEnvelope
+
+    runner, _ = _runner(FakeCoordinator(), tmp_path)
+    params = runner._prepare_job_params(AttemptEnvelope.model_validate(offer), 0)
+
+    assert "local_checkpoints" not in params
+    assert left.is_file()

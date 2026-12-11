@@ -1,166 +1,136 @@
 ---
-task: MarineAppliedResearch/MARP_API#268
-repos: [marp-inference-worker, MARP_API]
-status: implementing
+task: MarineAppliedResearch/marp-inference-worker#91
+repos: [marp-inference-worker]
+status: verifying
 needs: []
 ---
 
 ## Goal
 
-The ML Dashboard's training page can now queue a training job, and its forms offer four
-Ultralytics arguments the worker refuses: the `box`, `cls` and `dfl` loss weights, and
-`mask_ratio`. A job that sets them trains at the defaults and the record says they were
-ignored.
-
-Separately, three of `training_runs`' columns in MARP_API are never filled. Two of them
-can only be filled by this worker, because it is the only thing that knows the answer:
-`compute_device`, which is whatever the worker resolved rather than whatever the job
-asked for, and `train_script_commit`, which is which build of this worker ran.
-
-When this is done a training job can set the loss weights and have them honoured, and
-every training attempt tells MARP which GPU it used and which build of the worker
-produced it.
-
-`loss_function` and `augmentation` are explicitly out of scope: they are not parameters
-anywhere today and need designing before anything can report them.
+A training that is stopped by a crash, a power cut or a Windows restart carries on from the
+last epoch it finished when the restarted worker is given the same job back, instead of
+starting again from epoch 1. The per-epoch reports MARP receives carry on from that epoch.
+Today only a planned Pause does this (MarineAppliedResearch/MARP_API#319).
 
 ## What was found
 
-**The loss weights are safe to accept and the exclusions are not arbitrary.** The
-allow-list exists because a handful of `model.train()` arguments change what a result
-*means* -- `project` and `name` decide where weights land, `resume` reinterprets the whole
-call, `device` is the worker's decision because a job is pinned to a slot. `box`, `cls`
-and `dfl` are gains on the three terms the detection loss is summed from. They change how
-well a run trains, never where its output goes or how it is read.
-
-**`mask_ratio` is segmentation-only and inert elsewhere, not harmful.** Read from
-Ultralytics 8.4.145 rather than from documentation: it is handed to the `Format` transform
-for every task, at `data/dataset.py:328`, but read only under `return_mask`, which comes
-from the dataset's `use_segments`. A detection run that sets it trains exactly as if it
-had not.
-
-**Types are the library's, not a guess.** `ultralytics.cfg` lists `box`, `cls` and `dfl`
-in `CFG_FLOAT_KEYS` and `mask_ratio` in `CFG_INT_KEYS`; defaults are 7.5, 0.5, 1.5 and 4.
-
-**There is exactly one structured channel from an attempt to MARP, and it is the settings
-report.** The terminal result route records an outcome, a failure reason and artifact
-hashes and nothing else (`coordinator_client.report_result`). The engine's own run summary
-reaches the coordinator only inside a final log event's `terminal` field
-(`runner._report_terminal_detail`), where no column can be read out of it. The `settings`
-event is the one thing already shaped as typed, named, sourced values, and MARP already
-writes it to `gpu_attempt_settings` and `gpu_attempt_ignored_params`
-(MARP_API#232).
+- **The checkpoint is destroyed at start, before anything could use it.** A job's workspace
+  is `state/jobs/<attempt id>/`, one per attempt. At start the worker reports the attempts in
+  `in-flight.json` as lost (`report_lost_job()`) and then `_prune_workspaces()` deletes every
+  workspace under `jobs/` (#65 R6) -- including the crashed attempt's
+  `work/train/run/weights/last.pt`. So even with a resume path, there would be nothing left.
+- **The next attempt is a different attempt id**, so it gets a new, empty workspace. The link
+  between the two is the job id: every workspace's `envelope.json` records
+  `spec.params._job_id`, the model and dataset hashes, the submitter's params and the
+  `spec.resume` it was given.
+- **The lease is 60 s** (`MARP_API/config/gpu-orchestration.js`). A restart takes longer, so
+  MARP has already marked the attempt `abandoned` and re-queued the job by the time the worker
+  is back. `publishResult` refuses a result for an abandoned attempt, so the worker cannot
+  upload the checkpoint after the fact with the lost report: MARP would not record it. Any
+  cross-machine answer needs a MARP_API change.
+- **Ultralytics already does the hard part.** `train(resume=True, save_dir=...)` takes a
+  `last.pt` from anywhere, continues at `ckpt["epoch"] + 1` with its own `train_args`, and
+  writes into the new attempt's folder (`save_dir` is in the resume override list in 8.4.145).
+  `_RunState.on_train_start` already reads `trainer.start_epoch`, and `on_epoch_end` numbers
+  epochs from `trainer.epoch`, so the per-epoch reports continue at the right number with no
+  change -- the same path #319 uses.
+- **`last.pt` is not written atomically** (`Path.write_bytes` of the whole checkpoint), so a
+  crash during the save leaves a truncated file. A truncated torch zip archive fails to load
+  (`PytorchStreamReader ... central directory`). A finished run's `last.pt` has had its
+  optimizer stripped and `epoch = -1`; Ultralytics refuses to resume one.
+- `JobContext.resume_from` is an unused placeholder ("always None in Milestone 1"). Left
+  alone: the ResumeRef path already uses params, and this follows it.
 
 ## Requirements
 
-- **R1** A training job may set `box`, `cls` and `dfl`, cast to float, and they reach
-  Ultralytics rather than being reported ignored.
-- **R2** A training job may set `mask_ratio`, cast to int.
-- **R3** Widening the allow-list does not admit `project`, `name`, `resume` or `device`.
-- **R4** Every training attempt reports `compute_device` -- the device `resolve_device()`
-  settled on, which a job's request is only one input to -- in its settings report, with
-  `source: "worker"`.
-- **R5** Every training attempt reports `train_script_commit` the same way, and always has
-  an answer: a commit sha from a checkout, the package version from an installed wheel.
-- **R6** A run started from a checkout with uncommitted changes says so, so a provenance
-  record never claims a reproducibility it does not have.
-- **R7** Every training attempt reports the `optimizer`, `lr0` and `momentum` Ultralytics
-  actually resolved, with `source: "resolved"`, in a second settings report sent before
-  the first epoch.
-- **R8** A value that cannot be read off the live optimizer is omitted, never filled in
-  from a default or from what was requested.
-- **R9** Every finished epoch reports its mean losses and its duration alongside the
-  validator's metrics, at the epoch boundary rather than at the end of the run.
-- **R10** A metric source that is absent contributes nothing, never a zero; a genuine
-  measurement of zero is still reported.
-
-## The contract this changes
-
-MARP_API should expect two new entries in a **training** attempt's settings report, in the
-shape it already accepts:
-
-```json
-{
-  "kind": "settings",
-  "payload": {
-    "engine": "marp_training",
-    "settings": {
-      "epochs":              {"value": 100,      "type": "int",   "source": "job"},
-      "box":                 {"value": 9.0,      "type": "float", "source": "job"},
-      "compute_device":      {"value": "cuda:0", "type": "str",   "source": "worker"},
-      "train_script_commit": {"value": "1a2b…",  "type": "str",   "source": "worker"}
-    },
-    "ignored": {}
-  }
-}
-```
-
-A **second** settings report follows, from `on_train_start`, before epoch 1:
-
-```json
-{
-  "kind": "settings",
-  "payload": {
-    "engine": "marp_training",
-    "settings": {
-      "optimizer": {"value": "AdamW", "type": "str",   "source": "resolved"},
-      "lr0":       {"value": 0.002,   "type": "float", "source": "resolved"},
-      "momentum":  {"value": 0.9,     "type": "float", "source": "resolved"}
-    },
-    "ignored": {}
-  }
-}
-```
-
-Three things the API side needs to know:
-
-- **`source: "worker"` is the discriminator.** Everything else in `settings` is
-  `"job"`. A reader must not treat `compute_device` as something the submitter chose; it
-  is what the worker resolved, which a job's request is only one input to.
-- **`train_script_commit` has two forms and they are distinguishable.** Forty hex
-  characters is a git commit, optionally suffixed `+dirty`. Anything else is the worker's
-  package version, which is the honest answer from a volunteer's wheel.
-- **`source: "resolved"` means Ultralytics decided it, and it overrides the `"job"` entry
-  of the same name.** `optimizer` and `lr0` appear in both reports when the job set them.
-  The resolved one is what ran. They differ whenever the job left `optimizer` at `auto` --
-  and `auto` also discards an `lr0` the job *did* send, which Ultralytics says in its own
-  log line, so the two disagreeing is normal rather than a fault.
-- **The second report is a second event, and MARP_API treats the first settings report as
-  the record.** Taking these values therefore needs a deliberate change on the API side:
-  either merge later reports when `source` is `"resolved"`, or read the resolved values
-  off the event. This is the one part that does not work by itself.
-- **An absent key means "could not be read", never "the default".** Nothing in the
-  resolved report is reconstructed.
-- **Nothing else changes.** No new event kind, no new route, no change to the result
-  payload. The names were chosen to match the `training_runs` columns they are for.
+- **R1** -- At start, a workspace that holds a training `last.pt` for a job one of the lost
+  attempts belonged to is kept, not pruned. Everything else is pruned as before.
+- **R2** -- When a training job is leased, the worker looks for a `last.pt` left on this
+  machine by an earlier attempt of the **same job, with the same model, dataset, params and
+  starting checkpoint**, and hands it to the engine. Newest first when there is more than one.
+- **R3** -- The engine resumes from the first local checkpoint that loads and is part way
+  through a run (has an optimizer, `0 <= epoch < epochs - 1`). One that is damaged or finished
+  is skipped with a warning; with none usable it falls back to the ResumeRef, then to the
+  starting weights -- exactly today's behaviour.
+- **R4** -- A run resumed from a local checkpoint reports progress and per-epoch results from
+  the epoch it resumed at, and says in its log which checkpoint it resumed from and after which
+  epoch.
+- **R5** -- When an attempt that was offered local checkpoints ends in anything other than a
+  hand-back (succeeded, failed, cancelled) and MARP accepts the result, the workspaces those
+  checkpoints came from are removed -- so a checkpoint that breaks a run costs one attempt, not
+  all of them, and finished jobs do not leave gigabytes behind.
+- **R6** -- Nothing changes for inference jobs, or for a training job with no local checkpoint.
 
 ## Open assumptions
 
-- [x] **A1 - API contract - blocking** - answered by the brief and by what is already
-  built: the two facts ride in the existing `settings` event rather than in a new channel.
-  The result route cannot carry them and the terminal log line cannot be read as a column.
-- [x] **A2 - behavioural - non-blocking** - `mask_ratio` is accepted although this engine
-  describes itself as `detect` and Ultralytics will ignore it there. Accepted anyway
-  because the dashboard offers it on its segmentation form and a job that sets it should
-  have the value recorded rather than filed as unrecognised. It is documented as
-  segmentation-only at the allow-list.
-- [x] **A4 - API contract - non-blocking** - the resolved values go in a *second* settings
-  report rather than being folded into the first. The first is sent before the model is
-  loaded, so none of them exist yet, and moving it would lose the property that an attempt
-  dying during setup still carries its record (MARP_API#232). The cost is that MARP_API's
-  "first report is the record" rule has to learn about `source: "resolved"`.
-- [x] **A5 - scientific/data-meaning - non-blocking** - `momentum` is reported although no
-  `training_runs` column asks for it. `optimizer='auto'` overrides momentum exactly as it
-  overrides lr0, so recording two of the three would leave the record quietly wrong about
-  the third. The settings catalogue registers names it does not know, so an unused entry
-  costs nothing and a missing one cannot be recovered later.
-- [x] **A3 - environment - non-blocking** - `train_script_commit` falls back to the
-  package version rather than being left empty when there is no git. A volunteer's
-  installed worker is the common case, and an empty column for every volunteer run is the
-  thing this requirement exists to stop.
+- [ ] **A1 · data-meaning · non-blocking** -- How the worker tells a local `last.pt` belongs to
+  this job and is complete. **Recommended:** belongs = the old workspace's `envelope.json` has
+  the same `_job_id`, engine, model sha256, dataset sha256, the same value for every param the
+  coordinator sent now, and the same `spec.resume` sha256 (or neither had one). Complete = it
+  loads with Ultralytics' own loader, carries an optimizer state, and its epoch is part way
+  (`0 <= epoch < epochs - 1`). A truncated file fails the load and is skipped. No fallback to
+  `best.pt` in this change (it would rescue the rare crash *during* the save; say if wanted).
+- [ ] **A2 · cross-repository · non-blocking** -- Upload a checkpoint every epoch so another
+  machine can continue? **Recommended: not in this change.** Same-machine resume is what the
+  issue asks for and needs no MARP_API change. Uploading after a crash is impossible without
+  one (the attempt is `abandoned` before the worker is back, and MARP refuses its result), and
+  uploading every epoch would move about 0.5 GB per epoch for a 1280 yolov8x run. If wanted,
+  it is a separate piece that needs MARP_API to accept a resume checkpoint mid-attempt.
+- [ ] **A3 · behavioural · non-blocking** -- A different worker gets the job. **Recommended:**
+  it starts from MARP's ResumeRef if there is one, otherwise from epoch 1 -- today's
+  behaviour, unchanged. No affinity is added (that would be MARP_API). This machine keeps its
+  checkpoint until it next starts with that job not among its lost attempts, or until an
+  attempt of the job ends here (R5).
+- [ ] **A4 · destructive / environment · non-blocking** -- R1 is an exception to #65 R6's
+  "everything left in `jobs/` goes at start". A kept workspace is about 1 GB for a yolov8x
+  1280 run (`last.pt` + `best.pt`). **Recommended:** keep only for jobs named by this start's
+  lost attempts, as above. Known gap: if the worker restarts *twice* before it is given the
+  job back, the second start no longer has the in-flight record and prunes it.
+- [ ] **A5 · behavioural · non-blocking** -- ResumeRef and local checkpoint both present.
+  **Recommended:** the local one is only offered when its attempt was started from the *same*
+  ResumeRef the new lease carries (or neither had one), which makes it strictly further on.
+  A lease carrying a different ResumeRef (a later Pause) wins. If the local checkpoint turns
+  out unusable, the engine falls back to the ResumeRef.
+- [ ] **A6 · behavioural · non-blocking** -- A crash in the short window after the last epoch
+  (final validation, plots, upload) leaves a *finished* `last.pt`. **Recommended:** treated as
+  unusable (R3), so that job trains again from the ResumeRef or the start. Publishing the
+  finished weights from it instead would be a separate change.
+- [ ] **A7 · behavioural · noticed, not changed** -- `report_lost_job()` reports a lost
+  attempt as `failed`, but after a restart longer than the 60 s lease MARP has already
+  abandoned it and spent an attempt; three crashes exhaust the default budget. Not touched.
 
-## Not covered
+## Decisions
 
-No real training run. Training needs a CUDA device; what is proven here is the plumbing --
-which settings reach the trainer and what the attempt reports -- exercised through `run()`
-with a stubbed `ultralytics`. A run on the hardware is the human's.
+- **2026-12-09** -- Local resume is passed as `params["local_checkpoints"]` (a list, newest
+  first) alongside the existing `params["resume_checkpoint"]`, so the engine can fall back in
+  order. The runner matches by `envelope.json`; only the engine (which already has torch)
+  opens a checkpoint.
+
+## Plan
+
+1. `jobs/local_checkpoint.py`: read a workspace's job id and `last.pt`; find matching
+   checkpoints for an envelope; say which workspaces to keep at start.
+2. `runner.py`: remember lost attempt ids in `report_lost_job()`; keep their jobs'
+   checkpoint workspaces in `_prune_workspaces()`; offer matches in `_prepare_job_params()`;
+   discard the sources in `_finish_job()` (R5).
+3. `training_engine.py`: pick the first usable local checkpoint, else ResumeRef, else fresh;
+   say which; `local_checkpoints` is a worker key, not an ignored setting.
+4. Tests in `tests/test_local_checkpoint.py`, `tests/test_training_engine.py`,
+   `tests/test_job_runner.py`.
+
+## Acceptance criteria
+
+- A workspace left by a crashed training attempt survives the next start; others do not.
+- The next lease of that job on this machine trains with `resume=True` from that `last.pt`,
+  into the new attempt's own folder, and the first progress report is the resumed epoch.
+- A truncated or finished `last.pt` does not fail the job; it trains as it would have today.
+- A different job, different settings, or a later ResumeRef never picks up the checkpoint.
+
+## Test plan
+
+See `.marp/verification.md`.
+
+## Status
+
+- **Gate:** verifying
+- **Notes:** implemented; targeted tests green (see verification.md). No assumption is blocking; all seven carry a recommendation for the human. Not run on a GPU.

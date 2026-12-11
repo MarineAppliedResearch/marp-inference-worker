@@ -1,0 +1,164 @@
+# test_windows_installer.py
+# Created: 2026-12-09
+# Author: Isaac Travers
+#
+# Checks the commands the Windows installer writes into its shortcuts (#92).
+# The installer is not built or run here. These tests read `windows-installer.iss`
+# the way Inno Setup does, then hand each shortcut's command line to the real
+# PowerShell with a stand-in launcher, which is exactly what Windows does at login.
+#
+# What belongs here: anything about what the Windows installer puts on a machine.
+
+# os.environ finds the Windows system directory Inno Setup calls {sys}.
+import os
+
+# subprocess runs PowerShell with a shortcut's command line, verbatim.
+import subprocess
+
+# sys says whether this machine has a PowerShell to run.
+import sys
+
+# Path finds the script from this file.
+from pathlib import Path
+
+import pytest
+
+
+# The installer script, two levels up from this file.
+_SCRIPT = Path(__file__).resolve().parent.parent / "packaging" / "windows-installer.iss"
+
+
+# _inno_fields()
+# Splits one Inno Setup section line into its named parameters.
+# Inputs: a line such as `Name: "x"; Parameters: "a ""b"" c"`.
+# Output: a mapping of parameter name to its value, as Inno Setup reads it.
+#
+# Inno's own rule: a value may be wrapped in double quotes, and inside one a doubled
+# quote stands for a single quote. Nothing else is an escape -- `&quot;` is copied
+# into the shortcut as eight characters, which is the defect this file exists for.
+def _inno_fields(line: str) -> dict[str, str]:
+
+    fields: dict[str, str] = {}
+    i = 0
+    while i < len(line):
+        # The name runs to the colon.
+        colon = line.index(":", i)
+        name = line[i:colon].strip()
+        i = colon + 1
+        while line[i] == " ":
+            i += 1
+
+        # A quoted value ends at a quote that is not doubled.
+        if line[i] == '"':
+            value = []
+            i += 1
+            while True:
+                if line[i] == '"' and line[i + 1:i + 2] == '"':
+                    value.append('"')
+                    i += 2
+                elif line[i] == '"':
+                    i += 1
+                    break
+                else:
+                    value.append(line[i])
+                    i += 1
+            fields[name] = "".join(value)
+        else:
+            end = line.find(";", i)
+            end = len(line) if end < 0 else end
+            fields[name] = line[i:end].strip()
+            i = end
+
+        # Past the separator to the next name.
+        i = line.find(";", i)
+        if i < 0:
+            break
+        i += 1
+
+    return fields
+
+
+# _launch_entries()
+# Every shortcut and post-install command that starts the launcher.
+# Inputs: none.
+# Output: (section, fields) pairs, from [Icons] and [Run].
+def _launch_entries() -> list[tuple[str, dict[str, str]]]:
+
+    entries = []
+    section = ""
+    for raw in _SCRIPT.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            continue
+        if section in ("[Icons]", "[Run]") and line and not line.startswith(";"):
+            fields = _inno_fields(line)
+            if "launcher.ps1" in fields.get("Parameters", ""):
+                entries.append((section, fields))
+    return entries
+
+
+# test_there_is_something_to_check()
+# Verifies the parser found the shortcuts, so the tests below cannot pass on nothing.
+# Inputs: none.
+# Output: pytest pass/fail result.
+def test_there_is_something_to_check() -> None:
+
+    names = {fields.get("Name") for _section, fields in _launch_entries()}
+
+    assert "{userstartup}\\MARP Inference Worker" in names
+    assert "{group}\\MARP Worker" in names
+    assert len(_launch_entries()) == 7
+
+
+# test_every_shortcut_names_the_launcher_as_one_argument()
+# Verifies each command line quotes the launcher's path with real quotes (#92).
+# Inputs: none.
+# Output: pytest pass/fail result.
+#
+# The installed Startup shortcut read `-File &quot;C:\...\launcher.ps1&quot;`, so
+# PowerShell looked for a file whose name began `&quot;` and the worker never started
+# after the 2026-12-08 restart.
+@pytest.mark.parametrize("section, fields", _launch_entries(), ids=lambda v: v if isinstance(v, str) else v.get("Name", "run"))
+def test_every_shortcut_names_the_launcher_as_one_argument(section, fields) -> None:
+
+    parameters = fields["Parameters"]
+
+    assert "&quot;" not in parameters
+    assert '-File "{app}\\launcher.ps1"' in parameters
+
+
+# test_powershell_finds_the_launcher_from_every_shortcut()
+# Verifies, with the real PowerShell, that each shortcut's command reaches the launcher.
+# Inputs: tmp_path, and each [Icons]/[Run] entry.
+# Output: pytest pass/fail result.
+#
+# The string check above says what the text is; this says what Windows does with it.
+# A stand-in launcher.ps1 records the arguments it was given, so the test also sees
+# that `-Screen window` or `-Control stop` arrived as the launcher's own parameters.
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows shortcut runs Windows PowerShell")
+@pytest.mark.parametrize("section, fields", _launch_entries(), ids=lambda v: v if isinstance(v, str) else v.get("Name", "run"))
+def test_powershell_finds_the_launcher_from_every_shortcut(tmp_path, section, fields) -> None:
+
+    record = tmp_path / "launched.txt"
+    (tmp_path / "launcher.ps1").write_text(
+        "param([string]$Screen, [string]$Control)\n"
+        f"Set-Content -LiteralPath '{record}' -Value \"screen=$Screen control=$Control\"\n",
+        encoding="utf-8",
+    )
+
+    # The constants Inno Setup expands when it writes the shortcut.
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    program = fields["Filename"].replace("{sys}", str(system))
+    arguments = fields["Parameters"].replace("{app}", str(tmp_path))
+
+    # One string, as a shortcut holds it: Windows splits it, not Python.
+    completed = subprocess.run(f'"{program}" {arguments}', capture_output=True, text=True, timeout=60)
+
+    assert record.is_file(), f"PowerShell never ran the launcher: {completed.stderr.strip()}"
+
+    # What followed the path in the shortcut, e.g. `-Screen window`, as the launcher saw it.
+    flag, value = fields["Parameters"].split('launcher.ps1" ', 1)[1].split()
+    screen = value if flag == "-Screen" else ""
+    control = value if flag == "-Control" else ""
+    assert record.read_text(encoding="utf-8-sig").strip() == f"screen={screen} control={control}"

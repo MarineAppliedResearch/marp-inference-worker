@@ -601,6 +601,21 @@ class JobRunner:
         save_identity(identity_path, self.identity)
         self._state.set_identity(self.identity.local_id, self.identity.worker_id)
 
+    # _enrol_at_start()
+    # Tries the start-up enrolment once.
+    # Inputs: none.
+    # Output: True when enrolled; False, with the reason shown in status, if not.
+    # Use this only from run_forever(), which retries it until MARP answers.
+    def _enrol_at_start(self) -> bool:
+
+        try:
+            self.ensure_enrolled(force=True)
+            return True
+        except Exception as error:
+            # Shown in status, so a worker waiting on MARP does not look idle.
+            self._state.note_error(f"waiting for MARP before taking work: {error}")
+            return False
+
     # report_lost_job()
     # Tells the coordinator about a job that was running when the worker died.
     # Inputs: none.
@@ -880,7 +895,15 @@ class JobRunner:
             # Never fatal: a worker that cannot tidy up must still take work.
             self._state.note_error(f"could not close orphaned watch windows: {error}")
 
-        self.ensure_enrolled(force=True)
+        # Enrol, and keep trying until MARP answers (#91). After a reboot the
+        # worker can start before MARP is reachable -- on a machine that runs
+        # MARP itself it always does. An enrolment that raised here used to end
+        # this thread with no error shown: the worker sat idle for good, and the
+        # crashed training it could have resumed was never taken back.
+        while not self._enrol_at_start():
+            if self._should_exit:
+                return
+            time.sleep(_ERROR_BACKOFF_S)
 
         # Report a job that did not survive the last restart, before taking new
         # work, so MARP can re-queue it promptly.
@@ -894,7 +917,12 @@ class JobRunner:
         # directories found on one, the oldest months old.
         self._prune_workspaces()
 
-        self._check_for_update(force=True)
+        # Outside the loop's error handling, so a failure here must not end the
+        # thread either; the loop checks again on its own interval.
+        try:
+            self._check_for_update(force=True)
+        except Exception as error:
+            self._state.note_error(f"could not check for an update at start: {error}")
 
         # The loop. Each pass services what is running and then, if there is
         # room, asks for one more job.

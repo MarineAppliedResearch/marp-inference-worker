@@ -26,6 +26,9 @@ import json
 # JSON -- so one unmeasured class would make the whole artifact unparseable.
 import math
 
+# shutil copies an earlier attempt's best weights into a resumed run.
+import shutil
+
 # time rate-limits how often weights are published.
 import time
 
@@ -1315,6 +1318,14 @@ class TrainingEngine(BaseEngine):
         )
         self._attach_callbacks(model, state)
 
+        # **A resumed run keeps the best it already had** (#91 R7, R8). Without it, a
+        # run whose later epochs never beat the earlier best ended with no best.pt here
+        # and published no weights at all -- job 1076 lost epoch 6 that way.
+        if resume_from:
+            state.resumed_best_epoch = _carry_best_forward(
+                ctx, Path(str(resume_from)), run_root / "run" / "weights"
+            )
+
         ctx.report_progress(0, total_epochs, "epochs", phase="training")
 
         try:
@@ -1356,6 +1367,19 @@ class TrainingEngine(BaseEngine):
         # The final best, published unconditionally -- it must never be the one
         # the rate limiter happened to skip (R11).
         best = state.best_weights_path()
+
+        # **A finished run always hands MARP a model** (#91 R9). No best.pt means a
+        # resumed run whose earlier best was not on this machine; its last epoch is
+        # still a trained model, where nothing is a lost run.
+        if (best is None or not best.is_file()) and not state.stopped_early:
+            last = state.last_weights_path()
+            if last is not None and last.is_file():
+                ctx.log(
+                    "no best weights on this machine; publishing the last epoch's weights instead",
+                    level="warning",
+                )
+                best = last
+
         published: dict[str, Any] | None = None
         if best is not None and best.is_file():
             sha256 = ctx.publish_artifact(best, "weights")
@@ -1586,6 +1610,35 @@ def _first_resumable(ctx: JobContext, candidates: list[Any]) -> str | None:
     return None
 
 
+# _carry_best_forward()
+# Copies the best.pt beside a local resume checkpoint into the resumed run (#91 R7).
+# Inputs: the job context, the checkpoint resumed from, and the new run's weights folder.
+# Output: the one-based epoch that best came from, or None when there was none to carry.
+# Ultralytics only writes best.pt when an epoch beats the restored best, so without
+# this copy a resumed run that never improves has no best weights to publish.
+def _carry_best_forward(ctx: JobContext, resumed_from: Path, weights_dir: Path) -> int | None:
+
+    # Ultralytics keeps best.pt beside last.pt; a ResumeRef from MARP has neither.
+    source = resumed_from.parent / "best.pt"
+    if not source.is_file():
+        return None
+
+    # Read before copying, so a best.pt the crash damaged is never carried.
+    try:
+        epoch = int(_load_checkpoint(source).get("epoch", -1))
+    except Exception as error:
+        ctx.log(f"not carrying the earlier best weights forward: {type(error).__name__}: {error}", level="warning")
+        return None
+
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, weights_dir / "best.pt")
+
+    # Zero-based in the file; a stripped best.pt says -1 and gives no epoch.
+    best_epoch = epoch + 1 if epoch >= 0 else None
+    ctx.log(f"carried the earlier attempt's best weights forward (epoch {best_epoch or 'unknown'})")
+    return best_epoch
+
+
 # _RunState
 # What one training run knows about itself while it is running.
 # Separate from the engine because the callbacks need somewhere to keep count,
@@ -1651,6 +1704,10 @@ class _RunState:
         self.best_metric: float | None = None
         self.last_metrics: dict[str, Any] = {}
 
+        # The epoch a resumed run's carried-forward best came from, so the early-stop
+        # count can start from it rather than from the resume (#91 R8).
+        self.resumed_best_epoch: int | None = None
+
         # When weights were last sent up, so the rate limit is measured from a
         # real publish rather than from the start of the run.
         self._last_publish_at = 0.0
@@ -1675,6 +1732,16 @@ class _RunState:
             self.epochs_done = start
             self._ctx.report_progress(start, self._total, "epochs", phase="training")
             self._ctx.log(f"resumed after epoch {start} of {self._total}")
+
+        # **Patience counts from the real best, not from the resume** (#91 R8).
+        # Ultralytics restores best_fitness from the checkpoint but builds a fresh
+        # EarlyStopping, which then treats the first resumed epoch as the best.
+        stopper = getattr(trainer, "stopper", None)
+        best_fitness = getattr(trainer, "best_fitness", None)
+        if self.resumed_best_epoch and stopper is not None and best_fitness is not None:
+            stopper.best_epoch = self.resumed_best_epoch
+            stopper.best_fitness = float(best_fitness)
+            self._ctx.log(f"early stopping counts from epoch {self.resumed_best_epoch}, the best so far")
 
         # Kept for the held-out test score, which must run at the same size.
         args = getattr(trainer, "args", None)
@@ -2128,6 +2195,16 @@ class _RunState:
         # rather than remembered, because the trainer may move to `run2` if a
         # directory already existed, and the glob finds whichever it chose.
         candidates = sorted(self._run_root.glob("*/weights/best.pt"))
+        return candidates[-1] if candidates else None
+
+    # last_weights_path()
+    # Where Ultralytics keeps the latest epoch's weights for this run.
+    # Inputs: none.
+    # Output: the path, or None when the run has not written one yet.
+    def last_weights_path(self) -> Path | None:
+
+        # Same lookup as best_weights_path(), for the fallback in #91 R9.
+        candidates = sorted(self._run_root.glob("*/weights/last.pt"))
         return candidates[-1] if candidates else None
 
     # on_epoch_end()

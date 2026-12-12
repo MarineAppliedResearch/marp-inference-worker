@@ -61,6 +61,22 @@ Today only a planned Pause does this (MarineAppliedResearch/MARP_API#319).
   all of them, and finished jobs do not leave gigabytes behind.
 - **R6** -- Nothing changes for inference jobs, or for a training job with no local checkpoint.
 
+### Follow-up, 2026-12-12: the resumed run lost its best model
+
+Job 1076 crashed after epoch 6, resumed, ran to epoch 14 and **published no weights**: no
+epoch after the resume beat epoch 6, so the new attempt's folder never got a `best.pt`, and
+`best_weights_path()` looks only there. The worker then deleted both workspaces, so epoch 6
+was gone. It also ran 3 epochs past where patience would have stopped it, because
+Ultralytics' early-stop counter is not in the checkpoint and restarts from zero.
+
+- **R7** -- A run resumed from a local `last.pt` copies the `best.pt` beside it into its own
+  weights folder before training, so the earlier best is still the run's best unless an
+  epoch beats it.
+- **R8** -- A resumed run's early-stop counter starts from the epoch that best came from, not
+  from the resume.
+- **R9** -- A succeeded run always hands MARP weights: when there is no `best.pt` at all, the
+  final `last.pt` is published as the weights, with a warning saying so.
+
 ## Open assumptions
 
 - [ ] **A1 · data-meaning · non-blocking** -- How the worker tells a local `last.pt` belongs to
@@ -95,7 +111,7 @@ Today only a planned Pause does this (MarineAppliedResearch/MARP_API#319).
   (final validation, plots, upload) leaves a *finished* `last.pt`. **Recommended:** treated as
   unusable (R3), so that job trains again from the ResumeRef or the start. Publishing the
   finished weights from it instead would be a separate change.
-- [ ] **A7 · behavioural · noticed, not changed** -- `report_lost_job()` reports a lost
+- [ ] **A7 · behavioural · non-blocking · noticed, not changed** -- `report_lost_job()` reports a lost
   attempt as `failed`, but after a restart longer than the 60 s lease MARP has already
   abandoned it and spent an attempt; three crashes exhaust the default budget. Not touched.
 

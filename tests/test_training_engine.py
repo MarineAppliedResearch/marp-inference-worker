@@ -2825,6 +2825,116 @@ def test_a_real_truncated_checkpoint_is_refused_by_the_real_loader(tmp_path) -> 
         training_module._resumable_epoch(torn)
 
 
+# NoImprovementModel
+# A stub whose resumed training finishes without beating the earlier best.
+# Ultralytics then writes last.pt only, which is what job 1076 left behind.
+class NoImprovementModel(StubTrainedModel):
+
+    def train(self, **kwargs) -> None:
+        self.train_kwargs = kwargs
+        weights = Path(kwargs["save_dir"]) / "weights"
+        weights.mkdir(parents=True, exist_ok=True)
+        (weights / "last.pt").write_bytes(b"epoch-14")
+
+
+# KeepingContext
+# A run context that keeps each published file's bytes under its role.
+class KeepingContext(RunContext):
+
+    def __init__(self, checkpoint_dir) -> None:
+
+        super().__init__(checkpoint_dir)
+        self.published: dict[str, bytes] = {}
+
+    def publish_artifact(self, path, kind) -> str:
+        self.published[kind] = Path(path).read_bytes()
+        return "0" * 64
+
+
+# test_a_resumed_run_that_never_improves_still_publishes_its_earlier_best()
+# Verifies #91 R7 through run(): the best.pt beside the resumed last.pt is the weights.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# Job 1076 crashed after epoch 6, resumed, ran to 14 without beating epoch 6, and
+# published no weights: the new attempt's folder never got a best.pt.
+def test_a_resumed_run_that_never_improves_still_publishes_its_earlier_best(tmp_path, monkeypatch) -> None:
+
+    model = NoImprovementModel(None)
+    module = types.ModuleType("ultralytics")
+    module.YOLO = lambda weights: model
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+
+    earlier = tmp_path / "675" / "weights"
+    earlier.mkdir(parents=True)
+    local = earlier / "last.pt"
+    best = earlier / "best.pt"
+    best.write_bytes(b"epoch-6-best")
+    a_checkpoint_loader(monkeypatch, {
+        str(local): a_part_way_checkpoint(8),
+        str(best): {"epoch": 5, "optimizer": {"state": {}}},
+    })
+
+    ctx = KeepingContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    summary = TrainingEngine().run(ctx, a_runnable_spec(tmp_path, epochs=30, local_checkpoints=[str(local)]))
+
+    assert ctx.published["weights"] == b"epoch-6-best"
+    assert summary["stopped_early"] is False
+    assert any("best weights forward (epoch 6)" in line for line in ctx.logs)
+
+
+# test_patience_counts_from_the_carried_best_not_from_the_resume()
+# Verifies #91 R8 against Ultralytics' real EarlyStopping.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+#
+# Job 1076, patience 5, best at epoch 6: it should stop after epoch 11. It ran to
+# 14, because the fresh EarlyStopping took the first resumed epoch as its best.
+def test_patience_counts_from_the_carried_best_not_from_the_resume(tmp_path) -> None:
+
+    # A hard dependency of the worker: missing, this must fail rather than skip.
+    from ultralytics.utils.torch_utils import EarlyStopping
+
+    ctx = RecordingContext()
+    state = training_module._RunState(ctx=ctx, total_epochs=15, run_root=tmp_path)
+    state.resumed_best_epoch = 6
+
+    trainer = FakeTrainer(epoch=6, metrics={}, best_fitness=0.5786)
+    trainer.start_epoch = 6
+    trainer.stopper = EarlyStopping(patience=5)
+    state.on_train_start(trainer)
+
+    # Epochs 7 to 11 all fall short of epoch 6; the trainer calls it one-based.
+    stops = [trainer.stopper(epoch, 0.55) for epoch in range(7, 12)]
+    assert stops == [False, False, False, False, True]
+
+
+# test_a_finished_run_with_no_best_publishes_its_last_epoch()
+# Verifies #91 R9: with no best.pt anywhere, the last epoch is the weights.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# A run resumed from MARP's ResumeRef has no best.pt beside it to carry, so the
+# same loss would happen there; a trained last epoch beats no model at all.
+def test_a_finished_run_with_no_best_publishes_its_last_epoch(tmp_path, monkeypatch) -> None:
+
+    model = NoImprovementModel(None)
+    module = types.ModuleType("ultralytics")
+    module.YOLO = lambda weights: model
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+
+    handed_back = tmp_path / "resume.pt"
+    handed_back.write_bytes(b"a-checkpoint")
+
+    ctx = KeepingContext(tmp_path / "attempt")
+    ctx.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    TrainingEngine().run(ctx, a_runnable_spec(tmp_path, epochs=30, resume_checkpoint=str(handed_back)))
+
+    assert ctx.published["weights"] == b"epoch-14"
+    assert any("publishing the last epoch's weights instead" in line for line in ctx.logs)
+
+
 # HeldOutContext
 # A run context that keeps every artifact it was handed, with JSON reports read back.
 class HeldOutContext(RunContext):

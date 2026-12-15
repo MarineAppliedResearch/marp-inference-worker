@@ -123,6 +123,11 @@ class JobProcess:
         # The artifacts the child published, keyed by role.
         self.artifacts: dict[str, dict[str, Any]] = {}
 
+        # Per-epoch files (MARP_API#391), not yet passed to the runner's hand-over.
+        # A list rather than the mapping above, because every epoch publishes the same
+        # two roles and each one has to reach MARP, not only the newest.
+        self._epoch_artifacts: list[dict[str, Any]] = []
+
         # The child's terminal event, once it has sent one.
         self.terminal: dict[str, Any] | None = None
 
@@ -255,6 +260,12 @@ class JobProcess:
                 }
                 return
 
+            # A per-epoch file is handed over while the job runs, so it is queued
+            # rather than kept for the end (MARP_API#391).
+            if kind == "artifact" and event.get("epoch") is not None:
+                self._epoch_artifacts.append(event)
+                return
+
             # An artifact is recorded under its role, so the runner can find
             # the results file without knowing what the engine called it.
             if kind == "artifact":
@@ -281,6 +292,29 @@ class JobProcess:
             events = self._pending_events
             self._pending_events = []
         return events
+
+    # queue_event()
+    # Adds an event to the next batch sent to the coordinator.
+    # Inputs: an event mapping, carrying its own seq.
+    # Output: none.
+    # Use this for an event the parent sends on the job's behalf while the child is
+    # still running, such as a per-epoch file having landed. Safe from any thread.
+    def queue_event(self, event: dict[str, Any]) -> None:
+
+        with self._lock:
+            self._pending_events.append(event)
+
+    # take_epoch_artifacts()
+    # Removes and returns the per-epoch files not yet passed on for hand-over.
+    # Inputs: none.
+    # Output: list of artifact events, oldest first.
+    # Use this from the runner on every pass, so each file leaves as soon as it exists.
+    def take_epoch_artifacts(self) -> list[dict[str, Any]]:
+
+        with self._lock:
+            artifacts = self._epoch_artifacts
+            self._epoch_artifacts = []
+        return artifacts
 
     # next_parent_seq()
     # Returns a sequence number the child has not used and will not use.

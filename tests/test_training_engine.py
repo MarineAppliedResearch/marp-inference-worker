@@ -3127,3 +3127,320 @@ def test_a_stopped_run_is_not_scored_on_the_test_split(tmp_path, monkeypatch) ->
     assert val_calls == []
     assert "final_metrics_test" not in ctx.published
     assert any("was stopped" in line for line in ctx.logs)
+
+
+# EpochContext
+# A JobContext for the per-epoch tests (MARP_API#391): keeps the epoch record, the
+# per-epoch files with their epoch numbers, and the warnings.
+class EpochContext(RecordingContext):
+
+    def __init__(self, checkpoint_dir) -> None:
+
+        super().__init__()
+        self.checkpoint_dir = checkpoint_dir
+        self.files: list[tuple[str, int | None, bytes]] = []
+        self.warnings: list[str] = []
+        self.stop = False
+
+    def publish_artifact(self, path, kind, epoch=None) -> str:
+        # The bytes are read now, as the parent's hand-over would read them.
+        self.files.append((kind, epoch, Path(path).read_bytes()))
+        return "0" * 64
+
+    def log(self, message, level="info") -> None:
+        super().log(message, level)
+        if level == "warning":
+            self.warnings.append(message)
+
+    def should_stop(self) -> bool:
+        return self.stop
+
+
+# HeldOutValidator
+# Stands in for the validator trainer.get_validator() builds: records how it was
+# called and what it was given, and scores the box family the way Ultralytics does.
+class HeldOutValidator:
+
+    def __init__(self, trainer_callbacks, fails=None) -> None:
+
+        # The trainer's own mapping, as Ultralytics' factory hands it over.
+        self.callbacks = trainer_callbacks
+        self.args = types.SimpleNamespace(plots=True)
+        self.save_dir = None
+        self.dataloader = None
+        self.metrics = None
+        self.calls: list[Any] = []
+        self.fails = fails
+
+    def add_callback(self, event, handler) -> None:
+        self.callbacks[event].append(handler)
+
+    def __call__(self, trainer=None, model=None):
+        self.calls.append(trainer)
+        for handler in self.callbacks.get("on_val_batch_end", []):
+            handler(self)
+        if self.fails is not None:
+            raise self.fails
+        self.metrics = FakeMetrics({0: "Lingcod"}, FakeFamily([0], [0.81], [0.74], [0.77], [0.79], [0.52]))
+        return {"metrics/precision(B)": 0.81, "fitness": 0.52}
+
+
+# EpochTrainer
+# A trainer at `on_fit_epoch_end` with the factories the held-out pass builds from.
+class EpochTrainer(FakeTrainer):
+
+    def __init__(self, epoch, validator, loaders, stop=False) -> None:
+
+        super().__init__(epoch, {"metrics/precision(B)": 0.6}, fitness=0.4, best_fitness=0.5)
+        self.batch_size = 8
+        self.world_size = 1
+        self.stop = stop
+        self.callbacks = validator.callbacks
+        self._validator = validator
+        self._loaders = loaders
+
+    def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
+        self._loaders.append({"path": dataset_path, "batch": batch_size, "rank": rank, "mode": mode})
+        return types.SimpleNamespace(close=lambda: None)
+
+    def get_validator(self):
+        return self._validator
+
+
+# a_dataset_with_a_test_split()
+# Writes a data.yaml naming a test split with one image in it.
+# Inputs: tmp_path.
+# Output: the data.yaml path.
+def a_dataset_with_a_test_split(tmp_path: Path) -> Path:
+
+    data_yaml = tmp_path / "ds" / "data.yaml"
+    test_dir = data_yaml.parent / "test" / "images"
+    test_dir.mkdir(parents=True)
+    (test_dir / "frame-0001.jpg").write_bytes(b"jpeg")
+    data_yaml.write_text(f"names:\n- Lingcod\nnc: 1\ntest: {test_dir.as_posix()}\n", encoding="utf-8")
+    return data_yaml
+
+
+# an_epoch_run()
+# A run state for a run with a test split, and what its held-out pass is built from.
+# Inputs: tmp_path, monkeypatch, and a failure for the validator to raise.
+# Output: (the state, the context, the validator, the loader calls).
+def an_epoch_run(tmp_path, monkeypatch, fails=None):
+
+    from collections import defaultdict
+
+    # The default callbacks, without importing Ultralytics.
+    monkeypatch.setattr(training_module, "_clean_callbacks", lambda: defaultdict(list))
+
+    ctx = EpochContext(tmp_path / "attempt")
+    state = training_module._RunState(
+        ctx=ctx, total_epochs=5, run_root=tmp_path / "train",
+        data_yaml=a_dataset_with_a_test_split(tmp_path),
+    )
+
+    # The trainer's callbacks, carrying one of this engine's training hooks.
+    trainer_callbacks = defaultdict(list)
+    trainer_callbacks["on_val_batch_end"].append(state.on_val_batch_end)
+
+    return state, ctx, HeldOutValidator(trainer_callbacks, fails), []
+
+
+# test_each_epoch_is_scored_on_the_test_split_in_its_own_record()
+# Verifies MARP_API#391 item 1: the test/ keys ride in the epoch's own metric event.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# Also what the pass must not do: run the training's own callbacks, touch the
+# trainer's metrics, fitness or best, or build a second loader every epoch.
+def test_each_epoch_is_scored_on_the_test_split_in_its_own_record(tmp_path, monkeypatch) -> None:
+
+    state, ctx, validator, loaders = an_epoch_run(tmp_path, monkeypatch)
+    trainer_hooks = validator.callbacks
+
+    first = EpochTrainer(0, validator, loaders)
+    state.on_epoch_end(first)
+    state.on_epoch_end(EpochTrainer(1, validator, loaders))
+
+    # One metric event per epoch, each carrying the held-out numbers.
+    assert [step for step, _, _ in ctx.metrics] == [1, 2]
+    record = ctx.metrics[0][2]
+    assert record["test/precision"] == 0.81
+    assert record["test/recall"] == 0.74
+    assert record["test/mAP50"] == 0.79
+    assert record["test/mAP50-95"] == 0.52
+    assert record["test/seconds"] >= 0
+    assert record["metrics/precision(B)"] == 0.6, "the eval split's numbers are still there"
+
+    # The EMA on the trainer, not a model loaded again: the validator was handed it.
+    assert len(validator.calls) == 2 and validator.calls[0] is first
+
+    # One test loader for the run, single-process, at the eval split's batch.
+    assert loaders == [{"path": str(tmp_path / "ds" / "test" / "images"), "batch": 16,
+                        "rank": -1, "mode": "val"}]
+
+    # The training hooks did not fire: the trainer's mapping was not edited, and the
+    # validator was given a different one.
+    assert validator.callbacks is not trainer_hooks
+    assert trainer_hooks["on_val_batch_end"] == [state.on_val_batch_end]
+    assert not any(phase == training_module._VAL_BATCH_PHASE for _, phase, _ in ctx.metrics)
+    assert validator.args.plots is False
+
+    # The trainer's own record is as it was.
+    assert (first.metrics, first.fitness, first.best_fitness) == ({"metrics/precision(B)": 0.6}, 0.4, 0.5)
+
+
+# test_a_failed_test_pass_does_not_fail_the_epoch()
+# Verifies MARP_API#391 item 1's rule: a failure is a warning, never a failed epoch.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_failed_test_pass_does_not_fail_the_epoch(tmp_path, monkeypatch) -> None:
+
+    state, ctx, validator, loaders = an_epoch_run(
+        tmp_path, monkeypatch, fails=RuntimeError("CUDA out of memory")
+    )
+
+    state.on_epoch_end(EpochTrainer(0, validator, loaders))
+
+    assert state.epochs_done == 1
+    assert [step for step, _, _ in ctx.metrics] == [1]
+    assert not any(key.startswith("test/") for key in ctx.metrics[0][2])
+    assert any("CUDA out of memory" in line for line in ctx.warnings)
+
+    # Tried again next epoch, on a loader built afresh.
+    validator.fails = None
+    state.on_epoch_end(EpochTrainer(1, validator, loaders))
+    assert ctx.metrics[1][2]["test/mAP50-95"] == 0.52
+    assert len(loaders) == 2
+
+
+# test_a_stop_during_the_test_pass_ends_the_pass_and_then_the_run()
+# Verifies a stop is honoured inside the held-out pass, not after it.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_stop_during_the_test_pass_ends_the_pass_and_then_the_run(tmp_path, monkeypatch) -> None:
+
+    state, ctx, validator, loaders = an_epoch_run(tmp_path, monkeypatch)
+    ctx.stop = True
+
+    with pytest.raises(training_module._StopTraining):
+        state.on_epoch_end(EpochTrainer(0, validator, loaders))
+
+    # The epoch itself is still recorded, without a score it never finished.
+    assert [step for step, _, _ in ctx.metrics] == [1]
+    assert not any(key.startswith("test/") for key in ctx.metrics[0][2])
+
+
+# test_a_dataset_without_a_test_split_is_not_scored_each_epoch()
+# Verifies a run with no test split sends no test/ keys and says so once.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+def test_a_dataset_without_a_test_split_is_not_scored_each_epoch(tmp_path) -> None:
+
+    spec = a_runnable_spec(tmp_path)
+    ctx = EpochContext(tmp_path / "attempt")
+    state = training_module._RunState(
+        ctx=ctx, total_epochs=3, run_root=tmp_path / "train",
+        data_yaml=Path(spec["params"]["data_yaml"]),
+    )
+
+    for index in range(2):
+        state.on_epoch_end(FakeTrainer(index, {"metrics/precision(B)": 0.6}))
+
+    assert all(not any(key.startswith("test/") for key in metrics) for _, _, metrics in ctx.metrics)
+    assert sum("no test split" in line for line in ctx.logs) == 1
+
+
+# test_each_epoch_hands_over_its_weights_and_its_resume_point()
+# Verifies MARP_API#391 items 2 and 3: two files per epoch, each with its epoch.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+#
+# The weights are stripped from a copy and the resume point is a copy, so last.pt --
+# the file a resumed run carries on from -- is never altered.
+def test_each_epoch_hands_over_its_weights_and_its_resume_point(tmp_path, monkeypatch) -> None:
+
+    stripped: list[tuple[Path, Path]] = []
+
+    # strip_optimizer(source, target), as Ultralytics' writes the target only.
+    def fake_strip(source, target):
+        stripped.append((Path(source), Path(target)))
+        Path(target).write_bytes(b"weights of " + Path(source).read_bytes())
+
+    monkeypatch.setattr(training_module, "_strip_optimizer", fake_strip)
+
+    ctx = EpochContext(tmp_path / "attempt")
+    run_root = tmp_path / "train"
+    last = run_root / "run" / "weights" / "last.pt"
+    last.parent.mkdir(parents=True)
+    state = training_module._RunState(ctx=ctx, total_epochs=3, run_root=run_root)
+
+    for index in range(2):
+        # Ultralytics rewrites last.pt before the hook fires.
+        last.write_bytes(f"checkpoint after epoch {index + 1}".encode())
+        state.on_epoch_end(FakeTrainer(index, {"metrics/precision(B)": 0.6}))
+
+    assert [(role, epoch) for role, epoch, _ in ctx.files] == [
+        ("epoch_weights", 1), ("resume", 1), ("epoch_weights", 2), ("resume", 2),
+    ]
+
+    # The resume point is the epoch's whole checkpoint; the weights came from it.
+    assert ctx.files[1][2] == b"checkpoint after epoch 1"
+    assert ctx.files[0][2] == b"weights of checkpoint after epoch 1"
+    assert ctx.files[3][2] == b"checkpoint after epoch 2"
+
+    # Never last.pt itself, read or written by the stripper.
+    assert all(last not in pair for pair in stripped)
+    assert last.read_bytes() == b"checkpoint after epoch 2"
+
+    # Each epoch's copies are their own files, so one cannot replace another mid-upload.
+    assert len({target for _, target in stripped}) == 2
+
+
+# test_a_file_that_cannot_be_made_does_not_fail_the_epoch()
+# Verifies a stripping failure costs only the weights copy, not the resume point or the epoch.
+# Inputs: tmp_path and monkeypatch.
+# Output: pytest pass/fail result.
+def test_a_file_that_cannot_be_made_does_not_fail_the_epoch(tmp_path, monkeypatch) -> None:
+
+    def broken_strip(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(training_module, "_strip_optimizer", broken_strip)
+
+    ctx = EpochContext(tmp_path / "attempt")
+    last = tmp_path / "train" / "run" / "weights" / "last.pt"
+    last.parent.mkdir(parents=True)
+    last.write_bytes(b"checkpoint")
+    state = training_module._RunState(ctx=ctx, total_epochs=3, run_root=tmp_path / "train")
+
+    state.on_epoch_end(FakeTrainer(0, {"metrics/precision(B)": 0.6}))
+
+    assert state.epochs_done == 1
+    assert [(role, epoch) for role, epoch, _ in ctx.files] == [("resume", 1)]
+    assert any("disk full" in line for line in ctx.warnings)
+
+
+# test_an_early_stopped_runs_final_validation_is_not_an_epoch()
+# Verifies the extra epoch-end call after a patience stop is not taken for an epoch.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+#
+# Patience ending a five-epoch run after two sends Ultralytics' final validation as
+# index 2 -- "epoch 3", inside the total. It used to be counted, and with MARP_API#391
+# it would also publish the stripped last.pt as epoch 3's resume point.
+def test_an_early_stopped_runs_final_validation_is_not_an_epoch(tmp_path) -> None:
+
+    ctx = EpochContext(tmp_path / "attempt")
+    state = training_module._RunState(ctx=ctx, total_epochs=5, run_root=tmp_path)
+
+    state.on_epoch_end(FakeTrainer(0, {"metrics/precision(B)": 0.80}))
+    stopping = FakeTrainer(1, {"metrics/precision(B)": 0.82})
+    stopping.stop = True
+    state.on_epoch_end(stopping)
+
+    # Ultralytics' final validation, with the index advanced past the last epoch.
+    state.on_epoch_end(FakeTrainer(2, {"metrics/precision(B)": 0.84}))
+
+    assert state.epochs_done == 2
+    assert [step for step, _, _ in ctx.metrics] == [1, 2]
+    assert state.last_metrics["metrics/precision(B)"] == 0.84

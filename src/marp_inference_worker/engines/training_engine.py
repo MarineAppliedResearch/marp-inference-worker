@@ -1100,6 +1100,65 @@ def _test_split_images(data_yaml: Path) -> Path | None:
     return None
 
 
+# The roles a finished epoch's two files are handed over under (MARP_API#391).
+# MARP records both by these exact words and rotates old ones out by them.
+_EPOCH_WEIGHTS_ROLE = "epoch_weights"
+_RESUME_ROLE = "resume"
+
+
+# The per-epoch held-out keys, by the name `_overall_metrics()` gives each number.
+# The box family's numbers, under the names MARP's `epochs` columns are filled from.
+_HELD_OUT_KEYS = (
+    ("precision", "test/precision"),
+    ("recall", "test/recall"),
+    ("map50", "test/mAP50"),
+    ("map5095", "test/mAP50-95"),
+)
+
+
+# _strip_optimizer()
+# Writes a weights-only copy of a training checkpoint.
+# Inputs: the checkpoint to read and the path to write the copy to.
+# Output: none; the copy exists afterwards when stripping worked.
+# Ultralytics' own stripper, given a target so the source is only read: the source
+# here is a copy of last.pt, but last.pt itself must never be stripped mid-run,
+# because it is the resume point. Its own function so a test needs no torch.
+def _strip_optimizer(source: Path, target: Path) -> None:
+
+    from ultralytics.utils.torch_utils import strip_optimizer
+
+    strip_optimizer(str(source), str(target))
+
+
+# _clean_callbacks()
+# A fresh set of Ultralytics' default callbacks, with none of this engine's in it.
+# Inputs: none.
+# Output: the callbacks mapping a validator can be given.
+# The per-epoch held-out pass must not fire the live samples, phase markers or the
+# validation bar the training run reports. Its own function so a test needs no torch.
+def _clean_callbacks() -> Any:
+
+    from ultralytics.utils import callbacks
+
+    return callbacks.get_default_callbacks()
+
+
+# _close_loader()
+# Shuts a dataloader's worker processes down, the way Ultralytics closes its own.
+# Inputs: the loader.
+# Output: none. Never raises: a loader that cannot close is not a failed run.
+def _close_loader(loader: Any) -> None:
+
+    close = getattr(loader, "close", None)
+    if not callable(close):
+        return
+
+    try:
+        close()
+    except Exception:
+        pass
+
+
 # _score_test_split()
 # Scores the published weights on the held-out test split and publishes it (MARP_API#268 R4).
 # Inputs: the job context, the run state, the weights, the data.yaml, the device,
@@ -1315,6 +1374,8 @@ class TrainingEngine(BaseEngine):
             total_epochs=total_epochs,
             run_root=run_root,
             engine_name=self.engine_name,
+            # Only a data.yaml can name a test split; a classify directory cannot.
+            data_yaml=data_path if data_path.is_file() else None,
         )
         self._attach_callbacks(model, state)
 
@@ -1363,6 +1424,10 @@ class TrainingEngine(BaseEngine):
             # Published before the failure goes out, which takes it up with the result.
             _publish_resume_checkpoint(ctx, run_root, state)
             raise
+        finally:
+            # The per-epoch held-out loader's workers, which Ultralytics does not
+            # know about and so does not shut down with its own loaders.
+            state.close_held_out()
 
         # The final best, published unconditionally -- it must never be the one
         # the rate limiter happened to skip (R11).
@@ -1647,8 +1712,9 @@ class _RunState:
 
     # __init__()
     # Builds the state for one run.
-    # Inputs: the job context, the epoch total, where the run writes, and the
-    #   engine name the settings reports are filed under.
+    # Inputs: the job context, the epoch total, where the run writes, the
+    #   engine name the settings reports are filed under, and the data.yaml the
+    #   run trains from when it has one.
     # Output: initialized _RunState.
     def __init__(
         self,
@@ -1656,6 +1722,7 @@ class _RunState:
         total_epochs: int,
         run_root: Path,
         engine_name: str = "marp_training",
+        data_yaml: Path | None = None,
     ) -> None:
 
         self._ctx = ctx
@@ -1665,6 +1732,23 @@ class _RunState:
 
         self.epochs_done = 0
         self.publishes = 0
+
+        # Where a test split would be named, for the per-epoch held-out score
+        # (MARP_API#391). None for a run that cannot have one.
+        self._data_yaml = data_yaml
+
+        # The validator and loader for that score, built at the first epoch and
+        # reused, the way Ultralytics reuses its own for the eval split.
+        self._held_out_validator: Any = None
+        self._held_out_loader: Any = None
+
+        # Set once the held-out score is known not to be measurable for this run,
+        # so a missing split is said once rather than every epoch.
+        self._held_out_unavailable = data_yaml is None
+
+        # Set when a real epoch ends with the trainer stopping. Ultralytics' loop
+        # is over then, so any later epoch-end call is its final validation.
+        self._fit_over = False
 
         # Live-sample bookkeeping. `_global_step` is monotonic across the whole
         # run so batch points share one x axis; `_batch_in_epoch` resets each
@@ -2231,13 +2315,23 @@ class _RunState:
         # Those final metrics are the run's result and worth keeping; they are
         # simply not another epoch. Held as the latest metrics, which is what the
         # summary reports, and not counted.
-        if reported > self._total or reported <= self.epochs_done:
+        #
+        # **An early stop needs the third test.** When patience ends a run at
+        # epoch 20 of 30, the final validation arrives as "epoch 21", inside the
+        # total and past the count. `_fit_over` knows the loop had already ended,
+        # so that call is not taken for an epoch either -- which matters more now
+        # that every epoch also publishes files and scores the test split.
+        if self._fit_over or reported > self._total or reported <= self.epochs_done:
             raw = _epoch_metrics(trainer)
             if raw:
                 self.last_metrics = raw
             return
 
         self.epochs_done = reported
+
+        # Ultralytics sets `stop` before this hook on the epoch that ends its
+        # loop: patience, the last epoch, or a time limit.
+        self._fit_over = bool(getattr(trainer, "stop", False))
 
         # Ultralytics' metric names vary by task and version, which is exactly
         # why report_metrics takes a free-form mapping.
@@ -2250,8 +2344,15 @@ class _RunState:
             except (TypeError, ValueError):
                 pass
 
+        # The held-out score rides in the same epoch record (MARP_API#391). Scored
+        # before the report goes so the record is sent once, complete.
+        self.last_metrics.update(self._score_on_test_split(trainer))
+
         self._ctx.report_progress(self.epochs_done, self._total, "epochs", phase="training")
         self._ctx.report_metrics(self.epochs_done, "training", self.last_metrics)
+
+        # After the epoch record, so MARP has the epoch before it hears of its files.
+        self._publish_epoch_files(self.epochs_done)
 
         self._maybe_publish(trainer)
 
@@ -2263,6 +2364,193 @@ class _RunState:
         # than returning is what unwinds Ultralytics' own loop.
         if self._ctx.should_stop():
             raise _StopTraining()
+
+
+    # _score_on_test_split()
+    # Scores the weights this epoch just trained on the held-out test split (MARP_API#391).
+    # Inputs: the Ultralytics trainer, at `on_fit_epoch_end`.
+    # Output: the `test/` keys and `test/seconds`, or an empty mapping when nothing
+    #   was measured. Never raises: a failed pass is a warning, never a failed epoch.
+    #
+    # **In this process, on the trainer's own EMA model**, which is already on the
+    # GPU and is exactly what the eval split was just scored on. Loading the weights
+    # a second time would need a second model's worth of memory on a card training
+    # already nearly fills. The validator is handed the trainer, so it takes the EMA
+    # the same way the trainer's own validation does, and touches nothing the trainer
+    # keeps: not its metrics, its fitness, its best, or its own validator.
+    def _score_on_test_split(self, trainer: Any) -> dict[str, Any]:
+
+        if self._held_out_unavailable:
+            return {}
+
+        started = time.monotonic()
+        try:
+            validator = self._held_out(trainer)
+            if validator is None:
+                return {}
+
+            # The trainer does the same before its own validation, to avoid a spike.
+            clear = getattr(trainer, "_clear_memory", None)
+            if callable(clear):
+                clear(0.5)
+
+            validator(trainer=trainer)
+            box = getattr(getattr(validator, "metrics", None), "box", None)
+            overall = _overall_metrics(box) if box is not None else {}
+
+        except _StopTraining:
+            # The stop is honoured by on_epoch_end's own check once this returns.
+            self._ctx.log(
+                f"stop requested while scoring epoch {self.epochs_done} on the test split; not scored",
+                level="warning",
+            )
+            self.close_held_out()
+            return {}
+        except Exception as error:
+            self._ctx.log(
+                f"could not score epoch {self.epochs_done} on the held-out test split: "
+                f"{type(error).__name__}: {error}",
+                level="warning",
+            )
+            # Built afresh next epoch: a pass that broke part way leaves its loader
+            # part way through the split.
+            self.close_held_out()
+            return {}
+
+        # Only what was measured. A NaN is absence, not zero, and is left out.
+        scores = {
+            name: overall[key] for key, name in _HELD_OUT_KEYS if overall.get(key) is not None
+        }
+        if not scores:
+            self._ctx.log(
+                f"scoring epoch {self.epochs_done} on the test split measured nothing", level="warning"
+            )
+            return {}
+
+        scores["test/seconds"] = round(time.monotonic() - started, 3)
+        return scores
+
+
+    # _held_out()
+    # The validator for the per-epoch held-out score, built once.
+    # Inputs: the Ultralytics trainer.
+    # Output: the validator, or None when this run has no test split to score.
+    #
+    # Built from the trainer's own factories so it is the same task's validator over
+    # the same kind of loader as the eval split's, at the same batch -- twice the
+    # training batch, as Ultralytics sizes its own -- so the pass fits wherever the
+    # eval pass already fits. Raises when building fails; the caller warns.
+    def _held_out(self, trainer: Any) -> Any:
+
+        if self._held_out_validator is not None:
+            return self._held_out_validator
+
+        images = _test_split_images(self._data_yaml) if self._data_yaml is not None else None
+        if images is None:
+            self._held_out_unavailable = True
+            self._ctx.log("this dataset has no test split with images in it; epochs are not scored on one")
+            return None
+
+        world = max(int(getattr(trainer, "world_size", 1) or 1), 1)
+        batch = max(int(trainer.batch_size) // world, 1) * 2
+
+        # rank -1: one process, no distributed sampler, whatever the trainer is.
+        loader = trainer.get_dataloader(str(images), batch_size=batch, rank=-1, mode="val")
+        try:
+            validator = trainer.get_validator()
+
+            # Rebound, not edited: the factory hands over the trainer's own callbacks
+            # mapping, and changing that in place would change the training run's.
+            validator.callbacks = _clean_callbacks()
+            validator.add_callback("on_val_batch_end", self._stop_if_asked)
+            validator.dataloader = loader
+
+            # No plots, and its own folder: the eval split's plots in the run folder
+            # are published at the end and must not be overwritten by this pass.
+            validator.args.plots = False
+            validator.save_dir = self._run_root / "held_out"
+            validator.save_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            _close_loader(loader)
+            raise
+
+        self._held_out_validator = validator
+        self._held_out_loader = loader
+        self._ctx.log(f"each epoch is also scored on the held-out test split: {images}")
+        return validator
+
+
+    # _stop_if_asked()
+    # A validator callback that ends the held-out pass when the job is stopped.
+    # Inputs: the validator.
+    # Output: none; raises _StopTraining when a stop has arrived.
+    # A test split can take minutes, and the runner kills a child that does not stop.
+    def _stop_if_asked(self, _validator: Any) -> None:
+
+        if self._ctx.should_stop():
+            raise _StopTraining()
+
+
+    # close_held_out()
+    # Lets go of the held-out validator and shuts its loader's workers down.
+    # Inputs: none.
+    # Output: none. Safe to call at any time, any number of times.
+    def close_held_out(self) -> None:
+
+        loader = self._held_out_loader
+        self._held_out_validator = None
+        self._held_out_loader = None
+        if loader is not None:
+            _close_loader(loader)
+
+
+    # _publish_epoch_files()
+    # Hands a finished epoch's weights and its resume point to MARP (MARP_API#391).
+    # Inputs: the one-based epoch just finished.
+    # Output: none. Never raises: a file that could not be made or handed over is a
+    #   warning, and the run goes on.
+    #
+    # Both are copies. last.pt is rewritten by Ultralytics every epoch, and the parent
+    # uploads while training goes on, so an upload must never read the live file. The
+    # parent deletes each copy once it has been handed over.
+    def _publish_epoch_files(self, epoch: int) -> None:
+
+        last = self.last_weights_path()
+        if last is None or not last.is_file():
+            return
+
+        folder = Path(self._ctx.checkpoint_dir) / "epochs"
+        resume = folder / f"epoch{epoch:04d}-resume.pt"
+        weights = folder / f"epoch{epoch:04d}-weights.pt"
+
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(last, resume)
+        except OSError as error:
+            self._ctx.log(f"could not copy epoch {epoch}'s checkpoint: {error}", level="warning")
+            return
+
+        # Stripped from the copy, never from last.pt, which a resumed run needs whole.
+        try:
+            _strip_optimizer(resume, weights)
+            if weights.is_file():
+                self._ctx.publish_artifact(weights, _EPOCH_WEIGHTS_ROLE, epoch=epoch)
+            else:
+                self._ctx.log(f"could not strip epoch {epoch}'s weights; not recorded", level="warning")
+        except Exception as error:
+            self._ctx.log(
+                f"could not publish epoch {epoch}'s weights: {type(error).__name__}: {error}",
+                level="warning",
+            )
+
+        try:
+            self._ctx.publish_artifact(resume, _RESUME_ROLE, epoch=epoch)
+        except Exception as error:
+            self._ctx.log(
+                f"could not publish epoch {epoch}'s resume point: {type(error).__name__}: {error}",
+                level="warning",
+            )
+
 
     # _maybe_publish()
     # Sends the best weights up, if this epoch improved on them and it is time.

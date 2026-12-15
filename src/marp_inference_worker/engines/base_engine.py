@@ -102,9 +102,10 @@ class JobContext(Protocol):
 
     # publish_artifact()
     # Hands a finished file to the runner, which hashes it and offers it upstream.
-    # Inputs: local path and a role name such as "results" or "checkpoint".
+    # Inputs: local path, a role name such as "results" or "checkpoint", and the
+    #   training epoch the file belongs to, when it is a per-epoch file.
     # Output: the sha256 the runner recorded for that file.
-    def publish_artifact(self, path: Path, kind: str) -> str: ...
+    def publish_artifact(self, path: Path, kind: str, epoch: int | None = None) -> str: ...
 
     # should_stop()
     # True once the job has been told to stop. Engines must check it inside their

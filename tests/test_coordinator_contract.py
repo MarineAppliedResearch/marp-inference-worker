@@ -895,6 +895,53 @@ def test_a_refused_settings_report_is_kept_as_a_warning_log_line(coordinator) ->
     assert "must be one of" in kept["payload"]["message"]
 
 
+# test_an_artifact_record_travels_alone_in_the_agreed_shape()
+# Verifies the `artifact` event MARP records a per-epoch file from (MARP_API#391).
+# Inputs: the coordinator fixture.
+# Output: pytest pass/fail result.
+#
+# Its own batch, like a settings report, because a coordinator from before #391
+# refuses the kind and one refused event fails its whole batch. Refused, it is
+# kept as a warning log line under the same seq rather than lost.
+def test_an_artifact_record_travels_alone_in_the_agreed_shape(coordinator) -> None:
+
+    client, recorder = coordinator
+
+    # older_coordinator()
+    # Answers as a coordinator from before MARP_API#391: refuses the kind.
+    # Inputs: the request path and decoded body.
+    # Output: a refusal for a batch carrying an artifact event, else None.
+    def older_coordinator(path, body):
+
+        kinds = [event.get("kind") for event in (body or {}).get("events", [])]
+        if "/events" in path and "artifact" in kinds:
+            return 400, {"message": "events[0].kind must be one of: metric, log, settings."}
+        return None
+
+    recorder.decide = older_coordinator
+
+    record = {"role": "epoch_weights", "sha256": "a" * 64, "size_bytes": 1234, "epoch": 7}
+    events = [
+        {"seq": 0, "kind": "log", "level": "info", "message": "before"},
+        {"seq": 5, "kind": "artifact", **record},
+    ]
+    client.post_events(attempt_id="228", worker_id="65", lease_epoch=1, events=events)
+
+    batches = [request["body"]["events"] for request in recorder.for_path("/events")]
+
+    # The log alone first, then the record alone, then its fallback.
+    assert [[event["seq"] for event in batch] for batch in batches] == [[0], [5], [5]]
+
+    # Exactly the payload the contract names, under the kind MARP accepts.
+    assert batches[1][0]["kind"] == "artifact"
+    assert batches[1][0]["payload"] == record
+
+    kept = batches[2][0]
+    assert kept["kind"] == "log"
+    assert kept["payload"]["child_kind"] == "artifact"
+    assert kept["payload"]["epoch"] == 7
+
+
 # test_a_settings_report_to_an_unreachable_coordinator_still_raises()
 # Verifies the fallback does not hide a coordinator that is simply down.
 # Inputs: the coordinator fixture.

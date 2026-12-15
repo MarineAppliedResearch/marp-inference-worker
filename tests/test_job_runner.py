@@ -2842,3 +2842,123 @@ def test_a_different_job_is_not_offered_the_checkpoint(tmp_path: Path) -> None:
 
     assert "local_checkpoints" not in params
     assert left.is_file()
+
+
+# _a_training_job_mid_run()
+# A job whose child is "running" and has just published one epoch's two files.
+# Inputs: the runner and the pytest temporary directory.
+# Output: the JobProcess, already in a slot, and the two artifact events it emitted.
+#
+# No child process: the events are folded in exactly as the reader thread folds the
+# child's stdout lines, so what is under test is the runner's handling of them -- which
+# a real training cannot be made to produce without a GPU (MARP_API#391).
+def _a_training_job_mid_run(runner: JobRunner, tmp_path: Path):
+
+    from marp_inference_worker.engines.training_engine import _EPOCH_WEIGHTS_ROLE, _RESUME_ROLE
+    from marp_inference_worker.jobs.context import hash_file
+    from marp_inference_worker.jobs.job_process import JobProcess
+
+    job = JobProcess(_job_for(tmp_path, "attempt-epochs"), 0, runner._workspace_root)
+    job.workspace.mkdir(parents=True)
+    job.is_running = lambda: True
+
+    folder = job.workspace / "work" / "epochs"
+    folder.mkdir(parents=True)
+    emitted = []
+    for seq, (role, contents) in enumerate(
+        [(_EPOCH_WEIGHTS_ROLE, b"weights after epoch 4"), (_RESUME_ROLE, b"checkpoint after epoch 4")],
+        start=40,
+    ):
+        path = folder / f"epoch0004-{role}.pt"
+        path.write_bytes(contents)
+        event = {"seq": seq, "kind": "artifact", "at": time.time(), "role": role,
+                 "path": str(path), "sha256": hash_file(path), "size_bytes": len(contents), "epoch": 4}
+        job._handle_event(event)
+        emitted.append(event)
+
+    runner._jobs_by_slot[0] = job
+    return job, emitted
+
+
+# test_each_epochs_files_are_handed_over_while_the_job_runs()
+# Verifies MARP_API#391 item 4: per-epoch files go now, and MARP is then told.
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+#
+# Before #391 every file waited for _finish_job, so a run that ended any other way left
+# nothing in MARP. Here the job never finishes, and both files must still arrive, each
+# followed by an `artifact` event in exactly the contract's payload.
+def test_each_epochs_files_are_handed_over_while_the_job_runs(tmp_path: Path) -> None:
+
+    coordinator = FakeCoordinator()
+    coordinator.already_have_artifact = False
+    runner, _ = _runner(coordinator, tmp_path)
+    runner.ensure_enrolled()
+    job, emitted = _a_training_job_mid_run(runner, tmp_path)
+
+    records = lambda: [event for event in coordinator.events if event["kind"] == "artifact"]
+    assert _wait_until(runner, lambda: len(records()) == 2, deadline_s=10.0)
+
+    # Uploaded, in epoch order, while the job is still running and nothing is reported.
+    assert [upload["content"] for upload in coordinator.uploads] == [
+        b"weights after epoch 4", b"checkpoint after epoch 4",
+    ]
+    assert coordinator.results == []
+
+    # The contract: {role, sha256, size_bytes, epoch}, under the child's own seq.
+    for record, artifact in zip(records(), emitted):
+        assert record["seq"] == artifact["seq"]
+        assert record["payload"] == {
+            "role": artifact["role"], "sha256": artifact["sha256"],
+            "size_bytes": artifact["size_bytes"], "epoch": 4,
+        }
+
+    # The copies are gone once handed over, and nothing was kept for the end.
+    assert not any(Path(artifact["path"]).exists() for artifact in emitted)
+    assert job.artifacts == {}
+
+    runner._epoch_handovers.pop(job.attempt_id).close()
+
+
+# test_a_file_still_uploading_lands_before_the_result()
+# Verifies a finishing job's last epoch is recorded before its attempt ends.
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+#
+# MARP takes no events for an attempt once its result is in, so _finish_job has to
+# wait for the hand-over and send its records first.
+def test_a_file_still_uploading_lands_before_the_result(tmp_path: Path) -> None:
+
+    calls: list[str] = []
+
+    class SlowUpload(FakeCoordinator):
+        def upload_artifact(self, upload_url, path, attempt_id=None):
+            time.sleep(0.5)
+            super().upload_artifact(upload_url, path, attempt_id)
+
+        def post_events(self, attempt_id, worker_id, lease_epoch, events):
+            calls.extend(f"event:{event['kind']}" for event in events)
+            super().post_events(attempt_id, worker_id, lease_epoch, events)
+
+        def report_result(self, *args, **kwargs):
+            calls.append("result")
+            return super().report_result(*args, **kwargs)
+
+    coordinator = SlowUpload()
+    coordinator.already_have_artifact = False
+    runner, _ = _runner(coordinator, tmp_path)
+    runner.ensure_enrolled()
+    job, _ = _a_training_job_mid_run(runner, tmp_path)
+
+    # The child exits at once: the runner finds it finished on its first pass.
+    job.is_running = lambda: False
+    job.terminal = {"outcome": "succeeded", "payload": {}}
+    runner._service_running_jobs()
+
+    assert len(coordinator.uploads) == 2
+    assert calls.index("result") > max(i for i, call in enumerate(calls) if call == "event:artifact")
+    assert calls.count("event:artifact") == 2
+
+    # The end-of-run report is as before: per-epoch files are not named in it.
+    assert coordinator.results[0]["artifacts"] == []
+    assert runner._epoch_handovers == {}

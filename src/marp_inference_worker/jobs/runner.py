@@ -55,8 +55,9 @@ from marp_inference_worker.jobs.identity import (
     save_identity,
 )
 
-# One running job.
+# One running job, and the thread that hands its per-epoch files over (MARP_API#391).
 from marp_inference_worker.jobs.job_process import JobProcess
+from marp_inference_worker.jobs.epoch_handover import EpochHandover
 
 # The job spec schema, and how a heartbeat action is read.
 from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
@@ -137,6 +138,29 @@ _UPDATE_CHECK_INTERVAL_S = 60.0
 # Settled with Isaac on 2026-10-14 (#57 R7). The volunteer who wants their GPU
 # now does not wait for this -- that is the release action, #57 R10.
 _PAUSE_RELEASE_S = 300.0
+
+
+# _artifact_landed_event()
+# The event that tells MARP a per-epoch file is in its hands (MARP_API#391).
+# Inputs: the artifact event the child emitted for the file.
+# Output: an event of kind `artifact` whose payload is exactly {role, sha256,
+#   size_bytes, epoch}, the contract MARP records the file from.
+#
+# It reuses the child's own seq. The child's artifact event is never sent upstream --
+# the parent keeps it to find the file -- so that seq is unused at MARP and cannot
+# collide with anything the child sends before or after it.
+def _artifact_landed_event(artifact: dict[str, Any]) -> dict[str, Any]:
+
+    return {
+        "seq": artifact["seq"],
+        "kind": "artifact",
+        # When it landed, which is when MARP could first record it.
+        "at": time.time(),
+        "role": str(artifact["role"]),
+        "sha256": str(artifact["sha256"]),
+        "size_bytes": int(artifact.get("size_bytes", 0)),
+        "epoch": int(artifact["epoch"]),
+    }
 
 
 # _failure_reason()
@@ -463,6 +487,10 @@ class JobRunner:
         # Slot index -> the job running on it. A slot absent from this mapping
         # is free.
         self._jobs_by_slot: dict[int, JobProcess] = {}
+
+        # Attempt id -> the thread handing that job's per-epoch files to MARP while
+        # it runs (MARP_API#391). Made when the first one appears.
+        self._epoch_handovers: dict[str, EpochHandover] = {}
 
         # Leases for a job this machine is still running an earlier attempt of,
         # held until that child has gone (#73).
@@ -1505,8 +1533,13 @@ class JobRunner:
                 self._finish_job(slot_index, job)
                 continue
 
+            # A finished epoch's files leave now, off this loop, rather than at the
+            # end of the run (MARP_API#391).
+            self._pass_on_epoch_artifacts(job)
+
             # Send progress up and read the instruction that comes back. The
             # event batch rides along with it, so logging is not per-line HTTP.
+            events: list[dict[str, Any]] = []
             try:
                 events = job.take_events()
 
@@ -1541,6 +1574,13 @@ class JobRunner:
                 # network may be back before the lease expires, and killing it
                 # throws away work that is still valid.
                 self._state.note_error(f"heartbeat failed for {job.attempt_id}: {error}")
+
+                # A landed file's record goes again with the next batch: without it
+                # MARP holds the bytes and no row naming them. Resending is safe,
+                # because MARP keys every event on its seq.
+                for event in events:
+                    if event.get("kind") == "artifact":
+                        job.queue_event(event)
 
                 # **But a lease that has run out is** (#73). Past it MARP has taken
                 # the job back and may lease it again, here or elsewhere, so this
@@ -1703,6 +1743,15 @@ class JobRunner:
         # Give the reader thread a moment to finish draining, or a fast job's
         # terminal event can still be in flight.
         job.wait(timeout_s=5.0)
+
+        # The per-epoch files still on their way land first, so their records go in
+        # the batch below: MARP takes no events for an attempt once its result is in
+        # (MARP_API#391). Leases are kept while it waits, as for the final uploads.
+        self._pass_on_epoch_artifacts(job)
+        handover = self._epoch_handovers.pop(job.attempt_id, None)
+        if handover is not None:
+            with self._keepalive(job):
+                handover.close()
 
         # Send the last events before the terminal report, so the coordinator
         # has the log that explains the outcome.
@@ -1976,6 +2025,31 @@ class JobRunner:
         if failed:
             self._state.note_error(f"could not remove {failed} leftover job workspace(s)")
 
+    # _pass_on_epoch_artifacts()
+    # Queues a job's new per-epoch files on its hand-over thread (MARP_API#391).
+    # Inputs: the job.
+    # Output: none.
+    # Use this on every pass and once more at finish. The thread is made with the first
+    # file, so a job that publishes none -- every inference job -- never starts one.
+    def _pass_on_epoch_artifacts(self, job: JobProcess) -> None:
+
+        artifacts = job.take_epoch_artifacts()
+        if not artifacts:
+            return
+
+        handover = self._epoch_handovers.get(job.attempt_id)
+        if handover is None:
+            handover = EpochHandover(
+                hand_over=lambda artifact: self._hand_over_artifact(job, artifact),
+                landed=lambda artifact: job.queue_event(_artifact_landed_event(artifact)),
+                note=self._state.note,
+                name=f"epoch-handover-{job.attempt_id}",
+            )
+            self._epoch_handovers[job.attempt_id] = handover
+
+        for artifact in artifacts:
+            handover.submit(artifact)
+
     # _keepalive()
     # Heartbeats the finishing job, and every other job here, while the loop is busy.
     # Inputs: the job whose results are being handed over.
@@ -2016,8 +2090,9 @@ class JobRunner:
     # Offers one artifact by hash and uploads it only if asked.
     # Inputs: the job and the artifact event.
     # Output: mapping describing what happened.
-    # Use this from _finish_job(). Two steps, not one, so a results file the
-    # coordinator already has is never sent twice.
+    # Use this from _finish_job(), and from a job's EpochHandover thread for its
+    # per-epoch files. Two steps, not one, so a results file the coordinator
+    # already has is never sent twice.
     def _hand_over_artifact(self, job: JobProcess, artifact: dict[str, Any]) -> dict[str, Any]:
 
         sha256 = str(artifact["sha256"])

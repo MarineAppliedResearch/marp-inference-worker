@@ -244,11 +244,13 @@ class ChildJobContext:
 
     # publish_artifact()
     # Hands a finished file to the parent and returns its hash.
-    # Inputs: local path and a role name such as "results".
+    # Inputs: local path, a role name such as "results", and the training epoch the
+    #   file belongs to, if any.
     # Output: the sha256 of the file.
     # Use this for every result. The hash is computed here, in the process that
-    # wrote the file, so it describes exactly the bytes on disk.
-    def publish_artifact(self, path: Path, kind: str) -> str:
+    # wrote the file, so it describes exactly the bytes on disk. A file with an epoch
+    # is handed to MARP while the job runs rather than at its end (MARP_API#391).
+    def publish_artifact(self, path: Path, kind: str, epoch: int | None = None) -> str:
 
         # A missing file is an engine bug and must not be reported as a result.
         if not path.is_file():
@@ -259,15 +261,19 @@ class ChildJobContext:
         # envelope, so a field called `kind` would overwrite the event type and
         # the parent could no longer tell an artifact event from a log one.
         sha256 = hash_file(path)
-        self._emit(
-            "artifact",
-            {
-                "role": kind,
-                "path": str(path),
-                "sha256": sha256,
-                "size_bytes": path.stat().st_size,
-            },
-        )
+        fields: dict[str, Any] = {
+            "role": kind,
+            "path": str(path),
+            "sha256": sha256,
+            "size_bytes": path.stat().st_size,
+        }
+
+        # Present only for a per-epoch file: its presence is what tells the parent
+        # to hand the file over now instead of keeping it for the end.
+        if epoch is not None:
+            fields["epoch"] = int(epoch)
+
+        self._emit("artifact", fields)
         return sha256
 
     # emit_terminal()

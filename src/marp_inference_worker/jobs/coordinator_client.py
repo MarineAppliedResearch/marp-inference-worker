@@ -38,7 +38,17 @@ _MAX_EVENTS_PER_BATCH = 500
 # The event kinds the coordinator accepts from a worker.
 # `note` is the coordinator's own kind, for recording why it took a lease away.
 # `settings` is the attempt's record of how it ran (MARP_API#232).
-_WORKER_EVENT_KINDS = ("metric", "log", "settings")
+# `artifact` says a per-epoch file has landed, for MARP to record (MARP_API#391).
+_WORKER_EVENT_KINDS = ("metric", "log", "settings", "artifact")
+
+
+# The kinds that travel in a batch of their own, and what a refusal calls them.
+# Both are newer than some coordinators, and one refused event fails its whole
+# batch -- so sharing one would cost the metrics and log lines beside it.
+_SOLO_EVENT_KINDS = {
+    "settings": "settings report",
+    "artifact": "record of a handed-over file",
+}
 
 
 # What each kind of artifact actually is, by file extension.
@@ -484,8 +494,9 @@ class CoordinatorClient:
         # One refused event fails its whole batch, and a coordinator older than
         # MARP_API#232 refuses the kind -- so sharing a batch would cost the
         # metrics and log lines beside it, and the runner's heartbeat with them.
-        settings = [event for event in shaped if event["kind"] == "settings"]
-        others = [event for event in shaped if event["kind"] != "settings"]
+        # An artifact record is newer still (MARP_API#391) and goes the same way.
+        solo = [event for event in shaped if event["kind"] in _SOLO_EVENT_KINDS]
+        others = [event for event in shaped if event["kind"] not in _SOLO_EVENT_KINDS]
 
         # Batched, and keyed by seq so replay is safe. Split at the
         # coordinator's own batch limit: a job reporting a metric per frame
@@ -494,8 +505,8 @@ class CoordinatorClient:
             self._post_event_batch(attempt_id, worker_id, lease_epoch,
                                    others[start:start + _MAX_EVENTS_PER_BATCH])
 
-        for report in settings:
-            self._post_settings_report(attempt_id, worker_id, lease_epoch, report)
+        for report in solo:
+            self._post_alone(attempt_id, worker_id, lease_epoch, report)
 
     # _post_event_batch()
     # Sends one batch of already-shaped events.
@@ -519,9 +530,9 @@ class CoordinatorClient:
             },
         )
 
-    # _post_settings_report()
-    # Sends an attempt's settings report, and keeps it if it is refused.
-    # Inputs: attempt envelope fields and the shaped settings event.
+    # _post_alone()
+    # Sends a settings report or an artifact record alone, and keeps it if refused.
+    # Inputs: attempt envelope fields and the shaped event.
     # Output: none. Raises CoordinatorError only when the coordinator cannot be
     #   reached at all, the same as any other event.
     #
@@ -530,7 +541,7 @@ class CoordinatorClient:
     # log line under the same seq -- free, because a refused batch writes
     # nothing -- so the report still lands in the attempt's event stream and the
     # reason it was refused lands beside it.
-    def _post_settings_report(
+    def _post_alone(
         self,
         attempt_id: str,
         worker_id: str,
@@ -551,8 +562,11 @@ class CoordinatorClient:
                 "payload": {
                     **report["payload"],
                     "level": "warning",
-                    "message": f"the coordinator refused this attempt's settings report: {refused}",
-                    "child_kind": "settings",
+                    "message": (
+                        f"the coordinator refused this attempt's "
+                        f"{_SOLO_EVENT_KINDS.get(report['kind'], report['kind'])}: {refused}"
+                    ),
+                    "child_kind": report["kind"],
                 },
             }
 

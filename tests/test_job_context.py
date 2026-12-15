@@ -249,6 +249,27 @@ def test_publish_artifact_hashes_the_real_bytes(tmp_path: Path) -> None:
     assert event["size_bytes"] == results_path.stat().st_size
     assert "detections" not in event
 
+    # No epoch on an ordinary result: its absence is what keeps it for the end.
+    assert "epoch" not in event
+
+
+# test_a_per_epoch_artifact_carries_its_epoch(tmp_path)
+# Verifies the field that tells the parent to hand a file over now (MARP_API#391).
+# Inputs: pytest temporary directory.
+# Output: pytest pass/fail result.
+def test_a_per_epoch_artifact_carries_its_epoch(tmp_path: Path) -> None:
+
+    ctx, stream = _make_context(tmp_path)
+
+    weights = ctx.checkpoint_dir / "epoch0003-weights.pt"
+    weights.write_bytes(b"weights for epoch three")
+
+    ctx.publish_artifact(weights, "epoch_weights", epoch=3)
+
+    event = _events(stream)[0]
+    assert event["role"] == "epoch_weights"
+    assert event["epoch"] == 3
+
 
 # test_publish_artifact_refuses_a_missing_file(tmp_path)
 # Verifies that a nonexistent artifact is not reported as a result.

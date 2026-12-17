@@ -180,7 +180,8 @@ class HabitatEngine(BaseEngine):
             new = [s for s in settled if (s["substrate"], s["start_frame"]) not in reported]
             reported.update((s["substrate"], s["start_frame"]) for s in new)
             live(through, rows=[{**s, **source} for s in new],
-                            growing=[{k: s[k] for k in ("substrate", "start_frame", "end_frame")} for s in growing])
+                 growing=[{k: s[k] for k in ("substrate", "start_frame", "end_frame")} for s in growing],
+                 frame=read_upto[0] + 1)
 
         # Passes the reader's frames through, noting each one's number.
         def noting(frames_in):

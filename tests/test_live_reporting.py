@@ -55,7 +55,7 @@ def test_the_tracking_engine_reports_each_animal_as_its_track_ends(tmp_path: Pat
         def report_settings(self, _engine, _settings, _ignored):
             return None
 
-        def report_live(self, through_frame, rows=None, tracks=None, growing=None):
+        def report_live(self, through_frame, rows=None, tracks=None, growing=None, frame=None):
             reports.append({"through": through_frame, "rows": list(rows or []), "tracks": list(tracks or [])})
 
         def should_stop(self):

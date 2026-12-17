@@ -236,7 +236,8 @@ class ChildJobContext:
     # Inputs: through_frame, the first frame not yet decided -- every finished row for the
     #   frames before it is in `rows` or was in an earlier report, so a range resumed from
     #   it repeats none of them; rows, finished result rows exactly as the results file gets
-    #   them; tracks, the animals being tracked now; growing, habitat stretches not settled.
+    #   them; tracks, the animals being tracked now; growing, habitat stretches not settled;
+    #   frame, the frame the engine has reached, when that is past through_frame.
     # Output: none.
     # Use this about once a second of video and whenever a row is finished. The parent
     # sends the rows to MARP straight away; the results file at the end is still the record.
@@ -246,10 +247,12 @@ class ChildJobContext:
         rows: list[Mapping[str, Any]] | None = None,
         tracks: list[Mapping[str, Any]] | None = None,
         growing: list[Mapping[str, Any]] | None = None,
+        frame: int | None = None,
     ) -> None:
 
         self._emit("live", {
             "through_frame": int(through_frame),
+            "frame": int(frame if frame is not None else through_frame),
             "rows": [dict(row) for row in rows or []],
             "tracks": [dict(t) for t in tracks or []],
             "growing": [dict(g) for g in growing or []],

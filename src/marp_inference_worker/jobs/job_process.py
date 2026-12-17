@@ -272,6 +272,7 @@ class JobProcess:
                 self._live_rows.extend(event.get("rows") or [])
                 self._live_latest = {
                     "through_frame": event.get("through_frame"),
+                    "frame": event.get("frame", event.get("through_frame")),
                     "tracks": event.get("tracks") or [],
                     "growing": event.get("growing") or [],
                     "at": event.get("at"),

@@ -105,7 +105,7 @@ class JobContext(Protocol):
     # rows, what it is tracking now, and the first frame not yet decided. Optional: an
     # engine calls it through live_reporter(), so a context without it is not broken.
     def report_live(self, through_frame: int, rows: Any = None, tracks: Any = None,
-                    growing: Any = None) -> None: ...
+                    growing: Any = None, frame: int | None = None) -> None: ...
 
     # Reports every inference setting the engine runs with, once, before the
     # first frame (MARP_API#232).

@@ -172,6 +172,7 @@ def test_the_sender_gives_rows_back_and_stops_against_an_older_marp(tmp_path: Pa
 
     job._handle_event({"kind": "live", "through_frame": 10, "rows": [{"track_id": 1}], "tracks": []})
     assert sender.send_once() is False          # MARP unreachable: the row is kept
+    assert any("did not reach MARP" in n for n in notes)
     assert sender.send_once() is True
     assert sent[0]["rows"] == [{"track_id": 1}]
 

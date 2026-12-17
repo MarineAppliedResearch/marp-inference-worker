@@ -525,7 +525,7 @@ class CoordinatorClient:
 
         return self._post(
             f"/attempts/{attempt_id}/live",
-            {"worker_id": worker_id, "lease_epoch": lease_epoch, **report},
+            {"worker_id": coordinator_id(worker_id, "worker_id"), "lease_epoch": lease_epoch, **report},
         ) or {}
 
     # _post_event_batch()

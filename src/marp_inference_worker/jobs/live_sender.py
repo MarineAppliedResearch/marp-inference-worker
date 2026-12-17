@@ -58,6 +58,9 @@ class LiveSender:
         self.unsupported = False
         self.sent = 0
 
+        # Said once per job, so a report MARP keeps refusing is seen rather than retried quietly.
+        self._failure_noted = False
+
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
@@ -87,6 +90,9 @@ class LiveSender:
             if " 404" in str(error) or "returned 404" in str(error):
                 self.unsupported = True
                 self._note("MARP does not take live reports; this job's results go at the end")
+            elif not self._failure_noted:
+                self._failure_noted = True
+                self._note(f"a live report did not reach MARP; retrying: {error}")
             return False
         self.sent += 1
         return True

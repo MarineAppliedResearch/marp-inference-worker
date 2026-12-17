@@ -427,7 +427,8 @@ def test_a_live_report_goes_to_the_attempts_live_route(coordinator) -> None:
     assert call["path"] == "/api/v2/gpu/attempts/228/live"
     assert call["body"]["through_frame"] == 40
     assert call["body"]["rows"] == [{"track_id": 1}]
-    assert call["body"]["worker_id"] == "65"
+    # A number, as every other lease call sends it: MARP refuses "65" with a 400.
+    assert call["body"]["worker_id"] == 65
 
 
 # test_a_metric_batch_uses_the_kind_the_coordinator_accepts()

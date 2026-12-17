@@ -43,6 +43,13 @@ class JobStopped(RuntimeError):
     pass
 
 
+# live_reporter()
+# The context's report_live, or one that does nothing for a context without it.
+def live_reporter(ctx: Any):
+
+    return getattr(ctx, "report_live", None) or (lambda *_args, **_kwargs: None)
+
+
 # JobContext
 # The six calls an engine may make, and nothing else.
 # Inputs: supplied by the job runner in the child process.
@@ -93,6 +100,12 @@ class JobContext(Protocol):
     # Output: none. The mapping is deliberately not schema'd -- Ultralytics' metric
     # names differ by task and version, so pinning them here would be wrong.
     def report_metrics(self, step: int, phase: str, metrics: Mapping[str, Any]) -> None: ...
+
+    # Reports what the engine has found so far, while it runs (MARP_API#393): finished
+    # rows, what it is tracking now, and the first frame not yet decided. Optional: an
+    # engine calls it through live_reporter(), so a context without it is not broken.
+    def report_live(self, through_frame: int, rows: Any = None, tracks: Any = None,
+                    growing: Any = None) -> None: ...
 
     # Reports every inference setting the engine runs with, once, before the
     # first frame (MARP_API#232).

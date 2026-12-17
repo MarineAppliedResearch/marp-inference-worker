@@ -508,6 +508,26 @@ class CoordinatorClient:
         for report in solo:
             self._post_alone(attempt_id, worker_id, lease_epoch, report)
 
+    # post_live()
+    # Sends what a running job has found so far (MARP_API#393).
+    # Inputs: attempt envelope fields and the report from JobProcess.take_live().
+    # Output: MARP's answer, {written, already_held, action}. Raises CoordinatorError when
+    #   it could not be delivered -- a coordinator without the route answers 404.
+    # Finished rows in it are written as observations at once; resending them is safe,
+    # because MARP keys each on its attempt and its track or stretch.
+    def post_live(
+        self,
+        attempt_id: str,
+        worker_id: str,
+        lease_epoch: int,
+        report: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        return self._post(
+            f"/gpu/attempts/{attempt_id}/live",
+            {"worker_id": worker_id, "lease_epoch": lease_epoch, **report},
+        ) or {}
+
     # _post_event_batch()
     # Sends one batch of already-shaped events.
     # Inputs: attempt envelope fields and the batch.

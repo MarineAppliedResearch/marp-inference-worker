@@ -58,6 +58,7 @@ from marp_inference_worker.jobs.identity import (
 # One running job, and the thread that hands its per-epoch files over (MARP_API#391).
 from marp_inference_worker.jobs.job_process import JobProcess
 from marp_inference_worker.jobs.epoch_handover import EpochHandover
+from marp_inference_worker.jobs.live_sender import LiveSender
 
 # The job spec schema, and how a heartbeat action is read.
 from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
@@ -491,6 +492,9 @@ class JobRunner:
         # Attempt id -> the thread handing that job's per-epoch files to MARP while
         # it runs (MARP_API#391). Made when the first one appears.
         self._epoch_handovers: dict[str, EpochHandover] = {}
+
+        # One live sender per running job, keyed by attempt (MARP_API#393).
+        self._live_senders: dict[str, LiveSender] = {}
 
         # Leases for a job this machine is still running an earlier attempt of,
         # held until that child has gone (#73).
@@ -1363,6 +1367,20 @@ class JobRunner:
         self._write_inflight()
 
         job.start()
+
+        # What it finds goes to MARP as it finds it, not only at the end (MARP_API#393).
+        self._live_senders[job.attempt_id] = LiveSender(
+            take=job.take_live,
+            give_back=job.return_live_rows,
+            send=lambda report, job=job: self._client.post_live(
+                attempt_id=job.attempt_id,
+                worker_id=job.worker_id,
+                lease_epoch=job.lease_epoch,
+                report=report,
+            ),
+            note=self._state.note,
+            name=f"live-{job.attempt_id}",
+        )
         self._state.set_jobs(self._describe_jobs())
 
     # _prepare_job_params()
@@ -1752,6 +1770,11 @@ class JobRunner:
         if handover is not None:
             with self._keepalive(job):
                 handover.close()
+
+        # The last live findings go before the result: MARP takes none after it.
+        live = self._live_senders.pop(job.attempt_id, None)
+        if live is not None:
+            live.close()
 
         # Send the last events before the terminal report, so the coordinator
         # has the log that explains the outcome.

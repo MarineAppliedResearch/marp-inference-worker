@@ -107,6 +107,13 @@ class JobProcess:
         # Events not yet forwarded to the coordinator, drained in batches.
         self._pending_events: list[dict[str, Any]] = []
 
+        # What the engine has found while running (MARP_API#393): finished rows not yet
+        # accepted by MARP, oldest first, and the latest of everything else. Rows are kept
+        # until MARP takes them; the rest is only ever worth sending as it is now.
+        self._live_rows: list[dict[str, Any]] = []
+        self._live_latest: dict[str, Any] | None = None
+        self._live_changed = False
+
         # Highest sequence number the child has used, so the parent can send an
         # event of its own afterwards without colliding with one of the child's.
         self._highest_seq = -1
@@ -260,6 +267,18 @@ class JobProcess:
                 }
                 return
 
+            # Live findings: rows queue, the rest is a latest-value, like progress.
+            if kind == "live":
+                self._live_rows.extend(event.get("rows") or [])
+                self._live_latest = {
+                    "through_frame": event.get("through_frame"),
+                    "tracks": event.get("tracks") or [],
+                    "growing": event.get("growing") or [],
+                    "at": event.get("at"),
+                }
+                self._live_changed = True
+                return
+
             # A per-epoch file is handed over while the job runs, so it is queued
             # rather than kept for the end (MARP_API#391).
             if kind == "artifact" and event.get("epoch") is not None:
@@ -292,6 +311,32 @@ class JobProcess:
             events = self._pending_events
             self._pending_events = []
         return events
+
+    # take_live()
+    # Removes and returns what the engine found since the last call, as one report.
+    # Inputs: none.
+    # Output: {through_frame, rows, tracks, growing, at}, or None when nothing changed.
+    # Use this from the live sender; give the rows back with return_live_rows() when
+    # MARP did not take them, so they go first in the next report.
+    def take_live(self) -> dict[str, Any] | None:
+
+        with self._lock:
+            if not self._live_changed or self._live_latest is None:
+                return None
+            report = {**self._live_latest, "rows": self._live_rows}
+            self._live_rows = []
+            self._live_changed = False
+        return report
+
+    # return_live_rows()
+    # Puts rows MARP did not take back at the front of the queue.
+    # Inputs: the rows, in the order they were taken.
+    # Output: none.
+    def return_live_rows(self, rows: list[dict[str, Any]]) -> None:
+
+        with self._lock:
+            self._live_rows = list(rows) + self._live_rows
+            self._live_changed = True
 
     # queue_event()
     # Adds an event to the next batch sent to the coordinator.

@@ -524,7 +524,7 @@ class CoordinatorClient:
     ) -> dict[str, Any]:
 
         return self._post(
-            f"/gpu/attempts/{attempt_id}/live",
+            f"/attempts/{attempt_id}/live",
             {"worker_id": worker_id, "lease_epoch": lease_epoch, **report},
         ) or {}
 

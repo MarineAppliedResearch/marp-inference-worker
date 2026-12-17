@@ -408,6 +408,28 @@ def test_events_arrive_as_seq_kind_at_payload(coordinator) -> None:
     assert event["payload"]["level"] == "info"
 
 
+# test_a_live_report_goes_to_the_attempts_live_route()
+# Verifies the live report's path and body (MARP_API#393).
+# Inputs: the coordinator fixture.
+# Output: pytest pass/fail result.
+#
+# The client's prefix already ends in /gpu, so a route written with it again posted
+# to /api/v2/gpu/gpu/..., MARP answered 404, and the worker took that for a MARP
+# without the route and sent everything at the end, as before -- silently.
+def test_a_live_report_goes_to_the_attempts_live_route(coordinator) -> None:
+
+    client, recorder = coordinator
+
+    client.post_live(attempt_id="228", worker_id="65", lease_epoch=1,
+                     report={"through_frame": 40, "frame": 41, "rows": [{"track_id": 1}], "tracks": [], "growing": []})
+
+    [call] = recorder.for_path("/live")
+    assert call["path"] == "/api/v2/gpu/attempts/228/live"
+    assert call["body"]["through_frame"] == 40
+    assert call["body"]["rows"] == [{"track_id": 1}]
+    assert call["body"]["worker_id"] == "65"
+
+
 # test_a_metric_batch_uses_the_kind_the_coordinator_accepts()
 # Verifies the kind translation.
 # Inputs: the coordinator fixture.

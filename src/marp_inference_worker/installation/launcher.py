@@ -10,6 +10,8 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
+from marp_inference_worker.installation import server_trust
+
 
 def _read_json(path: Path) -> dict:
     # Windows PowerShell 5.1 writes `-Encoding utf8` with a BOM. Setup JSON is
@@ -157,6 +159,10 @@ def main() -> int:
     install_root = Path(os.environ.get("MARP_WORKER_INSTALL_ROOT") or local_app_data / "MARP" / "Worker")
     state_dir = Path(os.environ.get("MARP_WORKER_STATE_DIR") or install_root / "state")
     config = _read_json(install_root / "config.json")
+    # Trust the server this worker enrolled with, in this process and every one it starts:
+    # the tray, the updater and the worker (#18). Remembers its certificate on the first
+    # launch of a worker enrolled before the worker did that at enrolment.
+    server_trust.apply(str(config["coordinator_url"]), state_dir)
     if args.screen:
         config["screen"] = args.screen
     active_path = install_root / "active.json"

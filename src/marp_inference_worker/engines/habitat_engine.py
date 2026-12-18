@@ -112,6 +112,42 @@ class HabitatEngine(BaseEngine):
         model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
         return model
 
+    # open_watch()
+    # Opens the live window the species engine draws in, when the runner asked for one.
+    # Inputs: the job context, the spec, its params, the substrates, the video geometry, the first frame.
+    # Output: a started WatchDisplay, or None when the machine runs headless or the window failed.
+    # One window for every model run: the machine's screen mode decides, not the engine.
+    def open_watch(self, ctx: JobContext, spec: Mapping[str, Any], params: Mapping[str, Any],
+                   substrates: list[str], geometry: Any, start_frame: int) -> Any:
+
+        # The runner sets this only when the machine is in a display mode.
+        screen_mode = str(params.get("_watch_screen_mode", "off"))
+        if screen_mode not in {"window", "fullscreen"}:
+            return None
+
+        # Imported here, as the species engine does, so a headless run never loads the display.
+        from marp_inference_worker.watch import WatchDisplay
+
+        # Where the job began, so a resumed range is drawn as part of the whole job.
+        job_start = (spec.get("range") or {}).get("job_start_frame")
+        watch = WatchDisplay(
+            screen_mode=screen_mode,
+            workspace=Path(ctx.checkpoint_dir).parent,
+            warn=lambda message: ctx.log(message, level="warning"),
+            job_id=str(params.get("_job_id") or "") or None,
+            attempt_id=str(params.get("_attempt_id") or "") or None,
+            model_name=str((spec.get("model") or {}).get("name") or "") or None,
+            species_names=list(substrates),
+            # Tiled beside the other slots' windows rather than on top of them.
+            slot_index=int(params.get("slot_index") or 0),
+            slot_count=int(params.get("slot_count") or 1),
+            video_frames=geometry.total_frames or None,
+            job_start_frame=int(job_start) if job_start is not None else start_frame,
+            profile_root=(Path(str(params["watch_profile_root"]))
+                          if params.get("watch_profile_root") else None),
+        )
+        return watch if watch.start() else None
+
     # run()
     # Scores one range of video and makes its stretches.
     # Inputs: the job context and the job spec.
@@ -151,6 +187,12 @@ class HabitatEngine(BaseEngine):
         model = self.build_model(len(substrates), int(rules["input_size"]), Path(str(params["model_path"])))
         model.to(device).eval()
 
+        # The live window, in a list so the frame loop can drop it if it stops answering.
+        watch = [self.open_watch(ctx, spec, params, substrates, geometry, start_frame)]
+
+        # The habitat crop as the window draws a box: centre, width and height, 0..1 of the frame.
+        crop_box = [(crop.x0 + crop.x1) / 2, (crop.y0 + crop.y1) / 2, crop.x1 - crop.x0, crop.y1 - crop.y0]
+
         # The preparation the model was trained with, without the training-only changes.
         size = int(rules["input_size"])
         prepare = transforms.Compose([transforms.Resize((size, size)), transforms.ToTensor(),
@@ -166,11 +208,30 @@ class HabitatEngine(BaseEngine):
         # The last frame read, scored or not, for how far the range was covered.
         read_upto = [start_frame - 1]
 
-        # Passes the reader's frames through, noting each one's number.
+        # The crop, labelled with the substrates the latest scores put over their cut-offs.
+        # Raw per-frame scores: the window is for watching, the stretches are the result.
+        def crop_track() -> list[dict[str, Any]]:
+
+            if not scores:
+                return []
+            latest = scores[-1]
+            passing = [(name, float(latest[i])) for i, name in enumerate(substrates)
+                       if latest[i] >= float(rules["cut_offs"].get(name, 0.5))]
+            label = " + ".join(name for name, _ in passing) or "no substrate over its cut-off"
+            confidence = max((value for _, value in passing), default=float(latest.max()))
+            return [{"track_id": "habitat crop", "class_name": label, "confidence": confidence,
+                     "bbox_normalized": crop_box}]
+
+        # Passes the reader's frames through, noting each one's number and showing it.
         def noting(frames_in):
 
             for f in frames_in:
                 read_upto[0] = f.index
+                # Every frame is offered; the window skips what it cannot draw, without waiting.
+                if watch[0] is not None and not watch[0].present(
+                        f, f.index, crop_track(), range_start=start_frame, range_end=end_frame):
+                    watch[0].close()
+                    watch[0] = None
                 yield f
 
         # Scores a batch and keeps its numbers.
@@ -206,6 +267,8 @@ class HabitatEngine(BaseEngine):
                 score(batch_frames)
         finally:
             capture.release()
+            if watch[0] is not None:
+                watch[0].close()
 
         # The stretches, and every frame's scores beside them.
         ctx.report_progress(last_index - start_frame + 1, expected, "frames", phase="reducing")

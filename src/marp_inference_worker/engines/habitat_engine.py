@@ -26,7 +26,7 @@ from typing import Any, Mapping
 import numpy as np
 
 # The contract every engine is invoked through.
-from marp_inference_worker.engines.base_engine import BaseEngine, JobContext, JobUnrunnable
+from marp_inference_worker.engines.base_engine import BaseEngine, JobContext, JobUnrunnable, live_reporter
 
 # The architecture habitat models are built on.
 from marp_inference_worker.engines.habitat_training_engine import DINOV2_ARCHITECTURE
@@ -36,7 +36,7 @@ from marp_inference_worker.media.frame_range_reader import iter_frame_range, ope
 from marp_inference_worker.media.habitat_frames import CropBox, crop_fraction, sample_by_time
 
 # The stretch rules.
-from marp_inference_worker.reduction.habitat_stretches import HABITAT_REDUCTION, stretches_for
+from marp_inference_worker.reduction.habitat_stretches import HABITAT_REDUCTION, settled_stretches, stretches_for
 
 # Device selection is the worker's decision, not the engine's.
 from marp_inference_worker.system.device import cuda_device_count, resolve_device
@@ -166,6 +166,23 @@ class HabitatEngine(BaseEngine):
         # The last frame read, scored or not, for how far the range was covered.
         read_upto = [start_frame - 1]
 
+        # Settled stretches already reported live, by substrate and start (MARP_API#393).
+        source = {"video_source": video.get("source_name"), "jellyfin_item_id": video.get("jellyfin_item_id")}
+        reported: set[tuple[str, int]] = set()
+        live = live_reporter(ctx)
+
+        # Reports the stretches the frames so far settle, and those still growing.
+        def report_live() -> None:
+
+            settled, growing, through = settled_stretches(frames, times, np.stack(scores), rules)
+            if through is None:
+                return
+            new = [s for s in settled if (s["substrate"], s["start_frame"]) not in reported]
+            reported.update((s["substrate"], s["start_frame"]) for s in new)
+            live(through, rows=[{**s, **source} for s in new],
+                 growing=[{k: s[k] for k in ("substrate", "start_frame", "end_frame")} for s in growing],
+                 frame=read_upto[0] + 1)
+
         # Passes the reader's frames through, noting each one's number.
         def noting(frames_in):
 
@@ -195,6 +212,7 @@ class HabitatEngine(BaseEngine):
                 score(batch_frames)
                 batch_frames = []
                 ctx.report_progress(last_index - start_frame + 1, expected, "frames", phase="inferring")
+                report_live()
 
                 # A pause holds the model loaded; a stop finishes with what was scored.
                 ctx.wait_while_paused()
@@ -212,7 +230,10 @@ class HabitatEngine(BaseEngine):
         matrix = np.stack(scores) if scores else np.zeros((0, len(substrates)))
         stretches = stretches_for(frames, times, matrix, rules)
         workdir = Path(ctx.checkpoint_dir)
-        source = {"video_source": video.get("source_name"), "jellyfin_item_id": video.get("jellyfin_item_id")}
+
+        # The rest go live too, now the range is decided; the file below is still the record.
+        live(read_upto[0] + 1, rows=[{**s, **source} for s in stretches
+                                                if (s["substrate"], s["start_frame"]) not in reported])
         stretch_path = workdir / "habitat_stretches.jsonl"
         stretch_path.write_text("".join(json.dumps({**s, **source}) + "\n" for s in stretches), encoding="utf-8")
         score_path = workdir / "habitat_scores.jsonl"

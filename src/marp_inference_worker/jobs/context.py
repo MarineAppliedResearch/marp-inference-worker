@@ -231,6 +231,33 @@ class ChildJobContext:
         # rather than filing it as one more log line.
         self._emit("settings", {"engine": engine, "settings": dict(settings), "ignored": dict(ignored)})
 
+    # report_live()
+    # Reports what the engine has found so far, while it runs (MARP_API#393).
+    # Inputs: through_frame, the first frame not yet decided -- every finished row for the
+    #   frames before it is in `rows` or was in an earlier report, so a range resumed from
+    #   it repeats none of them; rows, finished result rows exactly as the results file gets
+    #   them; tracks, the animals being tracked now; growing, habitat stretches not settled;
+    #   frame, the frame the engine has reached, when that is past through_frame.
+    # Output: none.
+    # Use this about once a second of video and whenever a row is finished. The parent
+    # sends the rows to MARP straight away; the results file at the end is still the record.
+    def report_live(
+        self,
+        through_frame: int,
+        rows: list[Mapping[str, Any]] | None = None,
+        tracks: list[Mapping[str, Any]] | None = None,
+        growing: list[Mapping[str, Any]] | None = None,
+        frame: int | None = None,
+    ) -> None:
+
+        self._emit("live", {
+            "through_frame": int(through_frame),
+            "frame": int(frame if frame is not None else through_frame),
+            "rows": [dict(row) for row in rows or []],
+            "tracks": [dict(t) for t in tracks or []],
+            "growing": [dict(g) for g in growing or []],
+        })
+
     # report_metrics()
     # Reports engine metrics for one step of one phase.
     # Inputs: step number, phase name, and a free-form metric mapping.

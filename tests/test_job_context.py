@@ -79,6 +79,8 @@ def test_context_offers_exactly_the_documented_calls() -> None:
         # MARP_API#232. Outbound only, like log: the engine says how it ran and
         # learns nothing about MARP in return, which is what this list guards.
         "report_settings",
+        # MARP_API#393. Outbound only, like log: what the engine has found so far.
+        "report_live",
         "checkpoint_dir",
         "resume_from",
         "publish_artifact",

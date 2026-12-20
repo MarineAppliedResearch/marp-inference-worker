@@ -137,3 +137,34 @@ def test_a_handed_back_training_job_names_its_checkpoint() -> None:
 
     assert spec.resume.sha256 == "d" * 64
     assert spec.resume.url.endswith("d" * 64)
+
+
+# A habitat job, as MARP sends one: the model carries its decision rules (MARP_API#287).
+HABITAT = {
+    "engine": "marp_habitat",
+    "model": {"name": "habitat-feasibility-seed2", "sha256": "d" * 64, "ml_model_id": 178,
+              "task": "habitat", "architecture": "vit_base_patch14_dinov2.lvd142m",
+              "decision_rules": {"substrates": ["Rock", "Mud"], "cut_offs": {"Rock": 0.15, "Mud": 0.1},
+                                 "crop": {"x0": 0.25, "x1": 0.75, "y0": 0.5, "y1": 1},
+                                 "input_size": 518, "samples_per_second": 3, "average_s": 1,
+                                 "min_stretch_s": 2, "bridge_s": 2, "exclusive": []}},
+    "video": {"url": "http://media.invalid/v.mp4", "source_name": "v.mp4"},
+    "range": {"start_frame": 0, "end_frame": 1000},
+    "reduction": {"name": "habitat_stretches", "version": 1},
+}
+
+
+# test_a_habitat_models_decision_rules_reach_the_engine()
+# Verifies the rules survive validation and the dump the job process is given.
+# Inputs: none.
+# Output: pytest pass/fail result.
+#
+# Pydantic drops a field the model does not declare, so the rules MARP sent were
+# gone before the habitat engine looked for them, and every habitat job failed
+# as "the model's decision rules are missing" on a spec that carried them.
+def test_a_habitat_models_decision_rules_reach_the_engine() -> None:
+
+    spec = JobSpec.model_validate(HABITAT)
+    dumped = spec.model_dump(mode="json")
+
+    assert dumped["model"]["decision_rules"] == HABITAT["model"]["decision_rules"]

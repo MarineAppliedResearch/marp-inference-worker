@@ -53,6 +53,12 @@ class ModelRef(BaseModel):
     # The task as MARP names it: "detection", "classification" and so on.
     task: str | None = None
 
+    # A habitat model's decision rules -- substrates, cut-offs, crop, sampling and
+    # stretch lengths -- which the habitat engine turns scores into stretches with
+    # (MARP_API#287). Undeclared, pydantic dropped them, and every habitat job
+    # failed as missing rules on a spec that carried them. Absent for detectors.
+    decision_rules: dict[str, Any] | None = None
+
 
 # VideoRef
 # Names the video a job runs over: how to open it, and what MARP calls it.

@@ -164,3 +164,87 @@ def test_a_stop_publishes_the_stretches_scored_so_far(tmp_path):
     assert summary["stopped_early"] is True
     assert 0 < summary["processed_range"]["end_frame"] < 500
     assert "habitat_stretches" in ctx.published
+
+
+# FakeWatch
+# Stands in for the live window: records how it was opened, every frame offered, and the close.
+class FakeWatch:
+
+    # Every window opened in a test, so the test can read what was drawn.
+    opened: list["FakeWatch"] = []
+
+    # Keeps the arguments the engine opened it with.
+    def __init__(self, **kwargs) -> None:
+
+        self.kwargs = kwargs
+        self.presented: list[tuple[int, list]] = []
+        self.closed = False
+        FakeWatch.opened.append(self)
+
+    # The window came up.
+    def start(self) -> bool:
+
+        return True
+
+    # Records the frame number and the boxes drawn on it.
+    def present(self, frame, frame_number, tracks, range_start=None, range_end=None) -> bool:
+
+        self.presented.append((frame_number, tracks))
+        return True
+
+    # Records that the run closed it.
+    def close(self) -> None:
+
+        self.closed = True
+
+
+# test_a_habitat_run_shows_in_the_same_live_window()
+# In window mode a habitat run opens the window every model run uses, shows its frames with the
+# habitat crop labelled by what the model sees there, and closes it at the end.
+def test_a_habitat_run_shows_in_the_same_live_window(tmp_path, monkeypatch):
+
+    import marp_inference_worker.watch as watch_module
+    monkeypatch.setattr(watch_module, "WatchDisplay", FakeWatch)
+    FakeWatch.opened = []
+
+    video = write_video(tmp_path / "v.avi")
+    workdir = tmp_path / "job"
+    workdir.mkdir()
+    spec = spec_for(video)
+    spec["params"]["_watch_screen_mode"] = "window"
+    Engine().run(Context(workdir), spec)
+
+    assert len(FakeWatch.opened) == 1
+    window = FakeWatch.opened[0]
+    assert window.kwargs["screen_mode"] == "window"
+    assert window.kwargs["species_names"] == SUBSTRATES
+    assert window.closed
+
+    # Every decoded frame is offered, in order.
+    numbers = [number for number, _ in window.presented]
+    assert numbers == list(range(500))
+
+    # Once scores exist, the crop is drawn where the rules put it, labelled with what it shows.
+    drawn = [(number, tracks[0]) for number, tracks in window.presented if tracks]
+    assert drawn
+    assert all(track["bbox_normalized"] == [0.5, 0.75, 0.5, 0.5] for _, track in drawn)
+    early = [track["class_name"] for number, track in drawn if number < 200]
+    late = [track["class_name"] for number, track in drawn if number > 300]
+    assert early and set(early) == {"Rock"}
+    assert late and set(late) == {"Sand"}
+
+
+# test_a_headless_habitat_run_opens_no_window()
+# With the machine's screen off, nothing is opened.
+def test_a_headless_habitat_run_opens_no_window(tmp_path, monkeypatch):
+
+    import marp_inference_worker.watch as watch_module
+    monkeypatch.setattr(watch_module, "WatchDisplay", FakeWatch)
+    FakeWatch.opened = []
+
+    video = write_video(tmp_path / "v.avi")
+    workdir = tmp_path / "job"
+    workdir.mkdir()
+    Engine().run(Context(workdir), spec_for(video))
+
+    assert FakeWatch.opened == []

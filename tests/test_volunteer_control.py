@@ -459,6 +459,7 @@ def test_the_service_pass_actually_applies_the_pause() -> None:
     stub._deferred = []
     stub._preparing = {}
     stub._apply_pause_to_running_jobs = lambda: applied.append(True)
+    stub._close_windows_on_background = lambda: None
 
     # The tail of the pass refreshes what /status reports; stubbed out because
     # this test is about one line near the top and nothing else.
@@ -781,3 +782,58 @@ def test_a_fresh_job_is_measured_from_its_own_start() -> None:
     )
 
     assert "25%" in tray_module.tooltip_for("background", status)
+
+
+# test_background_closes_the_open_windows_at_once()
+# Verifies #100: turning the screen to off closes every live window now, once.
+# Inputs: none. Output: pytest pass/fail.
+# A job reads the screen mode only when it starts, so without this a window
+# stayed on screen until its job ended -- for every engine.
+def test_background_closes_the_open_windows_at_once(monkeypatch, tmp_path: Path) -> None:
+
+    from marp_inference_worker.jobs.runner import JobRunner
+    from marp_inference_worker.watch import display
+
+    closed: list[Path] = []
+    done = threading.Event()
+
+    def fake_close(root):
+        closed.append(Path(root))
+        done.set()
+        return 2
+
+    monkeypatch.setattr(display, "close_orphaned_windows", fake_close)
+
+    class _Stub:
+        pass
+
+    stub = _Stub()
+    stub._state = WorkerState()
+    stub._state.set_screen_mode("window")
+    stub._shown_screen_mode = "window"
+    stub._profile_root = tmp_path / "chromium-profiles"
+    check = JobRunner._close_windows_on_background.__get__(stub, _Stub)
+
+    # Still in window mode: nothing is closed.
+    check()
+    assert not done.wait(0.3)
+
+    # Background: the profile root's windows are closed, off the loop.
+    stub._state.set_screen_mode("off")
+    check()
+    assert done.wait(5)
+    assert closed == [tmp_path / "chromium-profiles"]
+
+    # Staying in background does not close again on every pass.
+    done.clear()
+    check()
+    assert not done.wait(0.3)
+    assert len(closed) == 1
+
+    # Foreground and back to background closes again.
+    stub._state.set_screen_mode("window")
+    check()
+    stub._state.set_screen_mode("off")
+    check()
+    assert done.wait(5)
+    assert len(closed) == 2

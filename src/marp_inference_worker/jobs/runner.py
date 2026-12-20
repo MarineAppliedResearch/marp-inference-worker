@@ -444,6 +444,9 @@ class JobRunner:
         self._state = worker_state
         self._state.set_screen_mode(screen_mode)
 
+        # The screen mode the loop last acted on, so a switch to off is seen once.
+        self._shown_screen_mode = screen_mode
+
         # How many jobs this machine will run at once.
         #
         # This used to be the number of CUDA devices, which meant a single-card
@@ -1518,6 +1521,35 @@ class JobRunner:
 
         return params
 
+    # _close_windows_on_background()
+    # Closes every open live window the moment the screen mode turns to off.
+    # Inputs: none; reads the worker's screen mode.
+    # Output: none.
+    # A job reads the mode once, when it starts, so Background used to leave each
+    # window on screen until its job ended (marp-inference-worker#100).
+    def _close_windows_on_background(self) -> None:
+
+        mode = self._state.screen_mode()
+        previous, self._shown_screen_mode = self._shown_screen_mode, mode
+        if mode != "off" or previous == "off":
+            return
+
+        # Off the loop: finding and ending the browsers takes PowerShell seconds.
+        # The jobs carry on headless; their windows stop answering and are dropped.
+        def close() -> None:
+
+            try:
+                from marp_inference_worker.watch.display import close_orphaned_windows
+
+                closed = close_orphaned_windows(self._profile_root)
+                if closed:
+                    self._state.note(f"closed {closed} watch window(s) for background mode")
+            except Exception as error:
+                # Never fatal: a window left up is untidy, a stopped worker is not.
+                self._state.note_error(f"could not close watch windows for background mode: {error}")
+
+        threading.Thread(target=close, name="close-watch-windows", daemon=True).start()
+
     # _service_running_jobs()
     # Heartbeats every running job and acts on the answers.
     # Inputs: none.
@@ -1542,6 +1574,9 @@ class JobRunner:
         # to stop new work arriving and leave a running job on the GPU, which is
         # the opposite of why somebody presses it (#57 R5).
         self._apply_pause_to_running_jobs()
+
+        # Background takes the windows down now, not when each job ends.
+        self._close_windows_on_background()
 
         # Iterate over a copy: finishing a job mutates the mapping.
         for slot_index, job in list(self._jobs_by_slot.items()):

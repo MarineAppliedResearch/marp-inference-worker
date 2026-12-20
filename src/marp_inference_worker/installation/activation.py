@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from marp_inference_worker.installation import credential_store
+from marp_inference_worker.installation import credential_store, server_trust
 from marp_inference_worker.installation.platform_info import current_platform, installed_compute_runtime
 from marp_inference_worker.jobs.identity import load_or_create_identity, save_identity
 from marp_inference_worker.jobs.worker_state import worker_version
@@ -20,6 +20,9 @@ def credential_path(state_dir: Path) -> Path:
 def activate(coordinator_url: str, activation_code: str, state_dir: Path) -> dict:
     identity_path = state_dir / "worker-identity.json"
     identity = load_or_create_identity(identity_path)
+    # The server's certificate, remembered now when no public authority vouches for it,
+    # so this request and every later one trust it (#18).
+    server_trust.apply(coordinator_url, state_dir)
     system, architecture = current_platform()
     response = httpx.post(
         f"{coordinator_url.rstrip('/')}/api/v2/gpu/workers/activate",

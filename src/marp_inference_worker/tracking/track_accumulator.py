@@ -195,6 +195,25 @@ class TrackAccumulator:
             return None
         return decide_species(track["species_evidence"])
 
+    # open_tracks()
+    # The animals being tracked now, as the live view shows them (MARP_API#393).
+    # Inputs: none.
+    # Output: list of {track_id, comname, first_frame, last_frame}, for each open track a
+    #   detection has given a species; one the tracker only predicted has none yet.
+    def open_tracks(self) -> list[dict[str, Any]]:
+        out = []
+        for track_id, track in self._active.items():
+            species = decide_species(track["species_evidence"])
+            if species is None or not track["frames"]:
+                continue
+            out.append({
+                "track_id": int(track_id),
+                "comname": species,
+                "first_frame": int(track["frames"][0]["frame"]),
+                "last_frame": int(track["last_seen"]),
+            })
+        return out
+
     # take_aged_out()
     # Closes and yields tracks the tracker has not seen for long enough.
     # Inputs: the current absolute frame index.

@@ -31,6 +31,7 @@ from marp_inference_worker.engines.base_engine import (
     BaseEngine,
     JobContext,
     JobUnrunnable,
+    live_reporter,
 )
 
 # The Ultralytics adapter supplies detection and the frame generator.
@@ -63,6 +64,9 @@ from marp_inference_worker.system.device import cuda_device_count, resolve_devic
 # Per-frame reporting would be one event per frame, which for an hour of video at
 # 30fps is 108,000 events. Every 30 frames is about one per second of video.
 _PROGRESS_EVERY_FRAMES = 30
+
+# How often the live findings go to MARP, in frames: about a second of video (MARP_API#393).
+_LIVE_EVERY_FRAMES = 25
 
 
 # IoU above which a track's box is considered to be the same thing as a
@@ -599,6 +603,10 @@ class TrackingEngine(BaseEngine):
         # tracker is built fresh for each range.
         track_ids_seen: set[Any] = set()
 
+        # Rows finished since the last live report (MARP_API#393).
+        live_rows: list[dict[str, Any]] = []
+        report_live = live_reporter(ctx)
+
         try:
             # One line per observation, written as tracks finish, so a long job
             # never holds all its results in memory either.
@@ -666,9 +674,18 @@ class TrackingEngine(BaseEngine):
                             spec=spec,
                             frame_rate=geometry.frame_rate,
                             data_type=data_type,
+                            live=live_rows,
                         )
 
                     frames_processed += 1
+
+                    # What it has found goes to MARP now, not at the end (MARP_API#393):
+                    # each finished row at once, and every second what it is tracking.
+                    # Every track that ended before this frame has been written, so a
+                    # range resumed from the next frame repeats none of them.
+                    if live_rows or frames_processed % _LIVE_EVERY_FRAMES == 0:
+                        report_live(frame.index + 1, rows=live_rows, tracks=accumulator.open_tracks())
+                        live_rows = []
 
                     # Report progress and check for a stop on the same cadence.
                     if frames_processed % _PROGRESS_EVERY_FRAMES == 0:
@@ -735,7 +752,10 @@ class TrackingEngine(BaseEngine):
                         spec=spec,
                         frame_rate=geometry.frame_rate,
                         data_type=data_type,
+                        live=live_rows,
                     )
+                report_live(start_frame + frames_processed, rows=live_rows, tracks=[])
+                live_rows = []
 
             # Report the final frame count, which the cadence above may have
             # skipped past, before handing the file over.
@@ -901,6 +921,7 @@ class TrackingEngine(BaseEngine):
         spec: Mapping[str, Any],
         frame_rate: float,
         data_type: str,
+        live: list[dict[str, Any]] | None = None,
     ) -> int:
 
         # Reduce the dense track to keyframes labelled start/middle/end.
@@ -930,4 +951,8 @@ class TrackingEngine(BaseEngine):
 
         # One JSON object per line, so the file streams both ways.
         results_file.write(json.dumps(observation) + "\n")
+
+        # And the same row to MARP now, when the caller is reporting live.
+        if live is not None:
+            live.append(observation)
         return 1

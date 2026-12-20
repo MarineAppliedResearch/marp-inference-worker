@@ -165,3 +165,36 @@ def stretches_for(frames: Sequence[int], times_ms: Sequence[float], scores: np.n
                 })
     out.sort(key=lambda s: (s["start_ms"], substrates.index(s["substrate"])))
     return out
+
+
+# settled_stretches()
+# The stretches the frames scored so far already decide, for reporting while a run goes
+# (MarineAppliedResearch/MARP_API#393).
+# A stretch is settled once nothing later can change it: every frame within the bridging gap
+# after its end has been scored, and averaged with its whole window. Before that a later
+# frame could still extend it, bridge it to the next run, or move its average.
+# Inputs: as stretches_for(), for the frames scored so far.
+# Output: (settled, growing, settled_through_frame). Each settled stretch is exactly the one
+#   stretches_for() gives over the whole range; growing ones may still change or vanish.
+#   settled_through_frame is the first scored frame not yet settled -- a range resumed from it
+#   repeats none of the settled stretches -- or None before any frame is scored.
+def settled_stretches(frames: Sequence[int], times_ms: Sequence[float], scores: np.ndarray,
+                      rules: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | None]:
+
+    if len(times_ms) == 0:
+        return [], [], None
+    step = frame_step_ms(rules)
+    half = int(round(float(rules["average_s"]) * 1000 / step / 2))
+
+    # How far past a stretch's end the frames must reach: the bridging gap, then the half
+    # window that averages the last frame in it, and a frame either side for rounding.
+    margin = float(rules["bridge_s"]) * 1000 + (half + 2) * step
+    horizon = float(times_ms[-1]) - margin
+
+    stretches = stretches_for(frames, times_ms, scores, rules)
+    settled = [s for s in stretches if s["end_ms"] <= horizon]
+    growing = [s for s in stretches if s["end_ms"] > horizon]
+
+    # The first frame past the horizon: everything before it is decided.
+    later = [f for f, t in zip(frames, times_ms) if t > horizon]
+    return settled, growing, int(later[0]) if later else int(frames[-1]) + 1

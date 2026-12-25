@@ -1836,211 +1836,154 @@ def test_a_childs_warning_reaches_the_operator_not_only_the_coordinator(tmp_path
     assert state.describe()["last_notice"] == "Chromium is missing at C:/x"
 
 
-# test_slots_are_shed_when_a_window_falls_below_real_time()
-# Verifies the live-slot heuristic.
-# Inputs: none.
-# Output: pytest pass/fail result.
-#
-# The derived slot count is a guess from VRAM and cores, and both said 4 on a
-# machine whose honest answer depended on the model and the video. What can be
-# observed is how fast the running jobs are going, and the goal is that every
-# watched window plays at least at real time -- a screen saver at 0.7x is a
-# machine that looks broken to whoever donated it.
-def test_slots_are_shed_when_a_window_falls_below_real_time() -> None:
+# _Job
+# A running job that reports a fixed rate, past its warm-up unless told otherwise.
+class _Job:
+
+    def __init__(self, rate: float, elapsed: float = 120.0) -> None:
+
+        self._rate = rate
+        self._elapsed = elapsed
+
+    def current_progress(self):
+
+        return {"done": int(self._rate * self._elapsed), "elapsed_s": self._elapsed}
+
+
+# _State
+# The worker state the slot rule touches, recording what it was told.
+class _State:
+
+    def __init__(self) -> None:
+
+        self.notes = []
+        self.permitted = None
+
+    def is_paused(self):
+
+        return False
+
+    def note_error(self, message):
+
+        self.notes.append(message)
+
+    def set_permitted_slots(self, permitted):
+
+        self.permitted = permitted
+
+
+# _slot_runner()
+# A JobRunner with only the slot rule's state, at a given ceiling and count.
+def _slot_runner(ceiling: int, effective: int):
+
     from marp_inference_worker.jobs import runner as runner_module
 
-    class FakeJob:
-        def __init__(self, rate: float) -> None:
-            self._rate = rate
-
-        def current_progress(self):
-            # Past the warm-up, so the rate counts.
-            elapsed = 120.0
-            return {"done": int(self._rate * elapsed), "elapsed_s": elapsed}
-
-    class FakeState:
-        def is_paused(self):
-            return False
-
-        def note_error(self, _message):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
     live = runner_module.JobRunner.__new__(runner_module.JobRunner)
-    live._slot_count = 4
-    live._effective_slots = 4
+    live._slot_count = ceiling
+    live._effective_slots = effective
     live._last_slot_decision_at = 0.0
-    live._state = FakeState()
+    live._throughput_at = {}
+    live._slot_hold_until = 0.0
+    live._progress_seen = {}
+    live._state = _State()
+    return live
 
-    # Four jobs, one of them below real time. One slot is given up.
-    live._jobs_by_slot = {0: FakeJob(30), 1: FakeJob(28), 2: FakeJob(18), 3: FakeJob(26)}
-    assert live._live_slot_count() == 3
 
-    # Still slow: keep shedding, but never below one -- a worker that took no
-    # work at all would be worse than a slow one.
-    live._jobs_by_slot = {0: FakeJob(10)}
-    live._effective_slots = 1
+# _decide()
+# One slot decision, as if the interval had passed.
+def _decide(live, jobs: list) -> int:
+
+    live._jobs_by_slot = dict(enumerate(jobs))
     live._last_slot_decision_at = 0.0
-    assert live._live_slot_count() == 1
+    return live._live_slot_count()
 
-    # Comfortably above real time, so another job is allowed. The margin
-    # matters: growing at exactly real time would slow everything below it
-    # again and shed the slot straight back.
-    live._effective_slots = 2
-    live._last_slot_decision_at = 0.0
-    live._jobs_by_slot = {0: FakeJob(60), 1: FakeJob(55)}
-    assert live._live_slot_count() == 3
 
-    # Above real time but inside the margin: hold, do not grow.
-    live._effective_slots = 2
-    live._last_slot_decision_at = 0.0
-    live._jobs_by_slot = {0: FakeJob(28), 1: FakeJob(27)}
-    assert live._live_slot_count() == 2
+# test_a_job_is_added_while_total_throughput_rises()
+# Verifies the worker grows while more jobs mean more frames per second in total.
+# Inputs: none. Output: pytest pass/fail.
+#
+# There is no real-time target any more (Isaac, 2026-12-24: "run as fast as it
+# can at as much utilization as possible"): a job that runs slower than live is
+# fine if the machine as a whole does more work.
+def test_a_job_is_added_while_total_throughput_rises() -> None:
 
-    # Fractionally under: hold. A machine at 24 f/s against a 25 target is
-    # playing at a speed nobody can tell from live, and shedding a quarter of
-    # the machine's throughput to chase 4% is the wrong trade. This worker
-    # settled at exactly that and gave away three slots for it.
-    live._effective_slots = 4
-    live._last_slot_decision_at = 0.0
-    live._jobs_by_slot = {0: FakeJob(24), 1: FakeJob(24), 2: FakeJob(23.5), 3: FakeJob(24)}
-    assert live._live_slot_count() == 4
+    live = _slot_runner(ceiling=6, effective=1)
+    assert _decide(live, [_Job(30)]) == 2
+    # Two jobs at 20 f/s each is 40 in total against 30 for one: keep growing,
+    # though each job is now below real time.
+    assert _decide(live, [_Job(20), _Job(20)]) == 3
+    assert live._state.permitted == 3
+
+
+# test_a_job_that_adds_no_throughput_is_given_back_and_held()
+# Verifies the worker sheds the job that did not pay, and stays below it for a while.
+# Inputs: none. Output: pytest pass/fail.
+def test_a_job_that_adds_no_throughput_is_given_back_and_held() -> None:
+
+    live = _slot_runner(ceiling=6, effective=2)
+    assert _decide(live, [_Job(25), _Job(25)]) == 3          # 50 f/s at two
+    # Three jobs share the card and total 51 f/s: not 5% better than two. Give it back.
+    assert _decide(live, [_Job(17), _Job(17), _Job(17)]) == 2
+    assert "taking 2 at a time" in live._state.notes[-1]
+    # Held: two jobs at full speed again do not grow straight back to three.
+    assert _decide(live, [_Job(25), _Job(25)]) == 2
+    # The hold over, it tries three again, since the mix of jobs may have changed.
+    live._slot_hold_until = 0.0
+    assert _decide(live, [_Job(25), _Job(25)]) == 3
+
+
+# test_no_decision_while_a_slot_is_idle_or_warming()
+# Verifies a count is judged only when every slot is busy and past its warm-up.
+# Inputs: none. Output: pytest pass/fail.
+#
+# Fewer jobs than slots says the queue is short, not that the machine is full;
+# and a job loading its model reports a rate near zero that would shed every
+# slot at the start of every run.
+def test_no_decision_while_a_slot_is_idle_or_warming() -> None:
+
+    live = _slot_runner(ceiling=6, effective=3)
+    assert _decide(live, [_Job(25), _Job(25)]) == 3                     # one slot idle
+    assert _decide(live, [_Job(25), _Job(25), _Job(0.5, elapsed=5)]) == 3  # one warming
+    assert live._throughput_at == {}
 
 
 # test_one_slot_decision_per_interval_not_one_per_poll()
-# Verifies the heuristic steps rather than slides.
-# Inputs: none.
-# Output: pytest pass/fail result.
+# Verifies the rule steps rather than slides.
+# Inputs: none. Output: pytest pass/fail.
 #
 # **This is the bug the first version shipped with.** The count was recomputed
-# on every poll, which runs several times a second, so one slow reading shed a
-# slot on every pass -- four to one in seconds, before any job could respond to
-# the first decision. A controller has to wait long enough to measure the
-# effect of what it just did.
+# on every poll, which runs several times a second, so one reading changed it on
+# every pass -- four to one in seconds, before any job could respond. A
+# controller has to wait long enough to measure the effect of what it just did.
 def test_one_slot_decision_per_interval_not_one_per_poll() -> None:
-    from marp_inference_worker.jobs import runner as runner_module
 
-    class Slow:
-        def current_progress(self):
-            return {"done": 600, "elapsed_s": 120.0}   # 5 f/s, far below real time
+    live = _slot_runner(ceiling=8, effective=1)
+    assert _decide(live, [_Job(30)]) == 2
 
-    class FakeState:
-        def is_paused(self):
-            return False
-
-        def note_error(self, _message):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
-    live = runner_module.JobRunner.__new__(runner_module.JobRunner)
-    live._slot_count = 4
-    live._effective_slots = 4
-    live._last_slot_decision_at = 0.0
-    live._state = FakeState()
-    live._jobs_by_slot = {0: Slow(), 1: Slow(), 2: Slow(), 3: Slow()}
-
-    # First call decides: one slot given up.
-    assert live._live_slot_count() == 3
-
-    # Hammered the way the poll loop hammers it. Nothing more may change until
-    # the interval is up, however slow the jobs still look.
+    # Hammered the way the poll loop hammers it: nothing changes until the
+    # interval is up, however busy the slots look.
+    live._jobs_by_slot = {0: _Job(30), 1: _Job(30)}
     for _ in range(50):
-        assert live._live_slot_count() == 3
-
-
-# test_a_warming_job_does_not_shed_a_slot()
-# Verifies the warm-up guard.
-# Inputs: none.
-# Output: pytest pass/fail result.
-#
-# Loading a model and opening a video take most of the first minute and report
-# a rate near zero. Without this the worker would shed every slot at the start
-# of every run and never take them back.
-def test_a_warming_job_does_not_shed_a_slot() -> None:
-    from marp_inference_worker.jobs import runner as runner_module
-
-    class Warming:
-        def current_progress(self):
-            return {"done": 3, "elapsed_s": 5.0}
-
-    class FakeState:
-        def is_paused(self):
-            return False
-
-        def note_error(self, _message):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
-    live = runner_module.JobRunner.__new__(runner_module.JobRunner)
-    live._slot_count = 4
-    live._effective_slots = 4
-    live._last_slot_decision_at = 0.0
-    live._state = FakeState()
-    live._jobs_by_slot = {0: Warming(), 1: Warming()}
-
-    assert live._live_slot_count() == 4
+        assert live._live_slot_count() == 2
 
 
 # test_a_worker_starts_at_one_job_and_grows_into_the_machine()
-# Verifies the ramp direction.
-# Inputs: none.
-# Output: pytest pass/fail result.
+# Verifies the ramp direction and the ceiling.
+# Inputs: none. Output: pytest pass/fail.
 #
-# Both directions converge, but only one is wrong quietly on the way. A machine
-# that starts at its derived ceiling and needs fewer spends minutes running
-# every job at a fraction of speed -- real work, on somebody's donated
-# computer, going slowly for no reason. Starting at one costs a fast machine a
-# short ramp and costs a slow machine nothing.
-#
-# An explicit --slots is believed immediately and does not ramp: somebody who
-# named a number has already decided.
+# Starting at one costs a fast machine a short ramp and a slow machine nothing;
+# starting at the ceiling would run every job slowly for minutes on a machine
+# that needs fewer. An explicit --slots is believed and does not ramp.
 def test_a_worker_starts_at_one_job_and_grows_into_the_machine(monkeypatch) -> None:
+
     from marp_inference_worker.jobs import runner as runner_module
 
     monkeypatch.setattr(runner_module, "derive_slot_count", lambda: 4)
+    live = _slot_runner(ceiling=runner_module.derive_slot_count(), effective=1)
 
-    derived = runner_module.JobRunner.__new__(runner_module.JobRunner)
-    derived._slot_count = runner_module.derive_slot_count()
-    derived._effective_slots = 1
-
-    # The ceiling is what was derived; the starting point is one.
-    assert derived._slot_count == 4
-    assert derived._effective_slots == 1
-
-    class Fast:
-        def current_progress(self):
-            return {"done": 7200, "elapsed_s": 120.0}   # 60 f/s, far above real time
-
-    class FakeState:
-        def is_paused(self):
-            return False
-
-        def note_error(self, _message):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
-        def set_permitted_slots(self, _permitted):
-            pass
-
-    derived._state = FakeState()
-    derived._jobs_by_slot = {0: Fast()}
-    derived._last_slot_decision_at = 0.0
-
-    # Grows one step at a time, never in a jump, and stops at the ceiling.
-    for expected in (2, 3, 4, 4):
-        derived._last_slot_decision_at = 0.0
-        assert derived._live_slot_count() == expected
+    # Every job keeps its full speed, so each step pays; one at a time, and it stops at the ceiling.
+    for running, expected in ((1, 2), (2, 3), (3, 4), (4, 4)):
+        assert _decide(live, [_Job(30) for _ in range(running)]) == expected
 
 
 # test_a_succeeded_attempt_reports_what_it_covered()

@@ -347,6 +347,39 @@ class WorkerTray:
     # Builds the tray menu: the three states, then the immediate release.
     # Inputs: none.
     # Output: a pystray.Menu.
+    # change_server()
+    # Asks for a new server address and points the worker at it.
+    # Inputs: none; shows a small prompt with the current address filled in.
+    # Output: True when the worker accepted the new address.
+    # The worker saves it and restarts onto that server, where it joins by itself
+    # (2026-12-24): nobody types a token. Cancelling, or the same address, changes nothing.
+    def change_server(self) -> bool:
+
+        from marp_inference_worker.installation.server_change import current_server
+
+        current = current_server() or ""
+        try:
+            import tkinter
+            from tkinter import messagebox, simpledialog
+
+            root = tkinter.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            typed = simpledialog.askstring("MARP worker", "Server address (for example https://host:3001):",
+                                           initialvalue=current, parent=root)
+            if not typed or typed.strip().rstrip("/") == current.rstrip("/"):
+                root.destroy()
+                return False
+            ok = self._post("/status/server", {"url": typed})
+            if not ok:
+                messagebox.showerror("MARP worker", "That address was not accepted. It must look like https://host:port.", parent=root)
+            root.destroy()
+            return ok
+        except Exception:
+            # No desktop toolkit: nothing to ask with, so leave the worker as it is.
+            return False
+
+
     # Separate from run() so it can be built and checked without a desktop --
     # run() needs a display and a message pump, this needs neither.
     def build_menu(self):
@@ -376,12 +409,16 @@ class WorkerTray:
         def release(icon, menu_item) -> None:
             self.release_gpu()
 
+        def server(icon, menu_item) -> None:
+            self.change_server()
+
         return pystray.Menu(
             item("background"),
             item("foreground"),
             item("paused"),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Give me my GPU now", release),
+            pystray.MenuItem("Change server...", server),
         )
 
 

@@ -203,51 +203,36 @@ _VRAM_PER_JOB_BYTES = 1536 * 1024 * 1024
 
 # The most slots derived capacity will offer on its own.
 #
-# VRAM says a 16 GB card could hold ten jobs. Throughput says otherwise: two
-# concurrent jobs measured 1.7x one job, not 2x, on a card at 14% utilisation,
-# so something contends well before the GPU does -- today the watch display's
-# per-frame handshake, and under it the CPU-side decode and tracking. A machine
-# that accepts ten jobs and runs all ten badly is worse than one that takes four
-# and finishes them, because the pool cannot tell the difference and neither can
-# the volunteer.
+# A ceiling, not a target: the worker starts at one job and only adds another
+# while doing so raises its total throughput (`_live_slot_count()`). The old
+# fixed four kept a 16 GB card at one or two jobs and 14% utilisation; Isaac,
+# 2026-12-24: "run as fast as it can at as much utilization as possible."
+_MAX_DERIVED_SLOTS = 16
+
+
+# How much more total throughput one more job must buy to be kept.
 #
-# Raise this when there is a measurement that supports it, not before.
-_MAX_DERIVED_SLOTS = 4
+# Jobs share the card, the CPU and the disk, so a job added past the point
+# where they contend makes each slower and the total no higher. Five per cent
+# is above the noise between two readings of the same mix of jobs.
+_SLOT_GAIN_NEEDED = 1.05
 
 
-# The frame rate MARP fixes video time at, and so what "real time" means here.
+# How long to stay below a slot count that did not pay, in seconds.
 #
-# A watched window below this is playing the dive in slow motion. The same 25
-# is `ASSUMED_FPS` in marp-api and was confirmed by measuring `framenum`
-# against `mediaPosition` across all ten videos this corpus holds: 25.01-25.05.
-_REAL_TIME_FPS = 25.0
-
-
-# How far above real time every job must be before another is taken on.
-#
-# Adding a job slows the ones already running, so growing at exactly real time
-# would immediately drop all of them below it and shed the slot again. The
-# margin is what stops that oscillation.
-_SLOT_GROWTH_MARGIN = 1.35
-
-
-# How far below real time is worth giving up a slot for.
-#
-# Not 1.0. A machine that settles at 24 f/s against a 25 f/s target is playing
-# the dive at a speed nobody can tell from live, and shedding a slot for it
-# costs a quarter of the machine's throughput to fix a rounding error. This
-# worker settled at 0.95x with four slots and would have thrown three of them
-# away chasing the last 4%.
-_SLOT_SHED_MARGIN = 0.9
+# The mix of models and videos changes from job to job, so a count that did not
+# pay now may pay later; trying again every fifteen minutes finds out without
+# spending most of the time over-committed.
+_SLOT_HOLD_S = 900.0
 
 
 # How long between slot decisions, in seconds.
 #
 # **The reason this exists is a bug it caused.** The count was recomputed on
-# every poll, so one slow reading shed a slot on every pass through the loop --
-# four slots to one in a few seconds, before a single job had a chance to speed
-# up in response. A decision has to be followed by enough running time to
-# measure its effect, or it is a ratchet rather than a controller.
+# every poll, so one reading changed it on every pass through the loop -- four
+# slots to one in a few seconds, before a single job had a chance to respond.
+# A decision has to be followed by enough running time to measure its effect,
+# or it is a ratchet rather than a controller.
 _SLOT_DECISION_INTERVAL_S = 45.0
 
 
@@ -299,11 +284,10 @@ def derive_slot_count() -> int:
 
     by_vram = int(total_vram // _VRAM_PER_JOB_BYTES) if total_vram else 1
 
-    # Leave the machine usable. A volunteer donating a GPU is still typing on
-    # the same computer, and taking every core to feed the card is how donated
-    # hardware stops being donated.
+    # Half the cores at most: each job decodes video on the CPU, and the other
+    # half keeps the computer usable for whoever is sitting at it.
     physical = os.cpu_count() or 2
-    by_cpu = max(1, physical // 4)
+    by_cpu = max(1, physical // 2)
 
     return max(1, min(by_vram, by_cpu, _MAX_DERIVED_SLOTS))
 
@@ -482,6 +466,17 @@ class JobRunner:
         # counts immediately; after that, one decision per interval so each is
         # followed by enough running time to see its effect.
         self._last_slot_decision_at = 0.0
+
+        # Total frames per second measured at each slot count, so one more job can
+        # be judged against what the count below it achieved.
+        self._throughput_at: dict[int, float] = {}
+
+        # No growing past a count that did not pay, until this monotonic time.
+        self._slot_hold_until = 0.0
+
+        # Each running job's last (frames done, seconds elapsed), so its rate is
+        # measured over the last interval rather than averaged over its whole run.
+        self._progress_seen: dict[int, tuple[float, float]] = {}
 
         # Publish the starting figure straight away. Left until the first
         # decision, `/status` fell back to the ceiling and reported three free
@@ -794,53 +789,64 @@ class JobRunner:
         return self._live_slot_count() - len(self._jobs_by_slot) - len(self._preparing)
 
     # _live_slot_count()
-    # How many jobs to run at once, given how fast they are actually going.
+    # How many jobs to run at once: as many as keep raising total throughput.
     # Inputs: none; reads the running jobs.
     # Output: between 1 and the configured slot count.
     #
-    # **Measured, not derived.** The slot count from `derive_slot_count()` is a
-    # guess from VRAM and cores, and both told this machine 4 when the honest
-    # answer depends on the model, the video and the card. What can be observed
-    # is how fast each running job is going, and the goal is a plain one: every
-    # watched window should play at least at real time, because a screen saver
-    # running at 0.7x is a machine that looks broken to the person donating it.
-    #
-    # So: if the slowest running job is below real time, take one fewer job
-    # next time. If every job is comfortably above it, allow one more, up to
-    # what was configured. Warming jobs are ignored -- a model load and a video
-    # open make the first seconds meaningless, and reacting to them would shed
-    # slots at the start of every run.
+    # **Measured, not derived.** One more job is taken on while the total frames
+    # per second across every job keeps rising; when the job last added bought
+    # less than `_SLOT_GAIN_NEEDED`, it is given back and the count holds for
+    # `_SLOT_HOLD_S`. There is no real-time target: a window shows whatever speed
+    # the work runs at (Isaac, 2026-12-24). A count is judged only when every slot
+    # is busy and past its warm-up -- fewer jobs than slots says something about
+    # the queue, not the machine.
     def _live_slot_count(self) -> int:
 
         # One decision per interval. This is called from the poll, which runs
-        # several times a second; acting every time turned one slow reading into
-        # a slide from four slots to one before any job could respond.
+        # several times a second.
         now = time.monotonic()
 
         if now - self._last_slot_decision_at < _SLOT_DECISION_INTERVAL_S:
             return self._effective_slots
 
-        rates = [
-            progress["done"] / progress["elapsed_s"]
-            for progress in (job.current_progress() for job in self._jobs_by_slot.values())
-            if progress.get("elapsed_s", 0) > _SLOT_WARMUP_S and progress.get("done")
-        ]
+        rates = []
+        seen = {}
+        for job in self._jobs_by_slot.values():
+            progress = job.current_progress()
+            done = float(progress.get("done") or 0)
+            elapsed = float(progress.get("elapsed_s") or 0)
+            if elapsed <= _SLOT_WARMUP_S or not done:
+                continue
+            seen[id(job)] = (done, elapsed)
+            # Over the last interval when the job was seen before, so a slow start
+            # does not hide how fast it runs now; over its whole run otherwise.
+            before = self._progress_seen.get(id(job))
+            if before and elapsed > before[1]:
+                rates.append((done - before[0]) / (elapsed - before[1]))
+            else:
+                rates.append(done / elapsed)
+        self._progress_seen = seen
 
-        # Nothing measurable yet: trust what was configured, and do not start
-        # the clock -- a decision needs a measurement behind it.
-        if not rates:
+        # Nothing measurable, or a slot idle or warming: no decision, and the clock
+        # is not started -- a decision needs a full measurement behind it.
+        if not rates or len(rates) < self._effective_slots:
             return self._effective_slots
 
         self._last_slot_decision_at = now
-        slowest = min(rates)
+        total = sum(rates)
+        self._throughput_at[self._effective_slots] = total
+        below = self._throughput_at.get(self._effective_slots - 1)
 
-        if slowest < _REAL_TIME_FPS * _SLOT_SHED_MARGIN and self._effective_slots > 1:
+        if below is not None and total < below * _SLOT_GAIN_NEEDED and self._effective_slots > 1:
             self._effective_slots -= 1
+            self._slot_hold_until = now + _SLOT_HOLD_S
+            # Readings above the new count describe a mix of jobs that has gone.
+            self._throughput_at = {k: v for k, v in self._throughput_at.items() if k <= self._effective_slots}
             self._state.note_error(
-                f"slowest job {slowest:.1f} f/s; taking {self._effective_slots} at a time "
-                f"so each stays at real time"
+                f"{self._effective_slots + 1} jobs ran {total:.0f} f/s against {below:.0f} f/s for "
+                f"{self._effective_slots}; taking {self._effective_slots} at a time"
             )
-        elif slowest > _REAL_TIME_FPS * _SLOT_GROWTH_MARGIN and self._effective_slots < self._slot_count:
+        elif self._effective_slots < self._slot_count and now >= self._slot_hold_until:
             self._effective_slots += 1
 
         # Publish it, so `/status` reports free slots against what the worker

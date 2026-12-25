@@ -198,7 +198,14 @@ def main() -> int:
     if not args.no_tray:
         _start_tray(port, state_dir)
 
+    restart_path = state_dir / "restart-requested"
     while True:
+        # Read again on every start: "Change server..." in the tray rewrites the
+        # address and restarts the worker through this loop (2026-12-24).
+        config = _read_json(install_root / "config.json")
+        if args.screen:
+            config["screen"] = args.screen
+        server_trust.apply(str(config["coordinator_url"]), state_dir)
         active = _read_json(active_path)
         pending = _read_json(pending_path) if pending_path.is_file() else None
         previous = str(pending.get("previous_release") or active["release"]) if pending else str(active["release"])
@@ -226,7 +233,10 @@ def main() -> int:
                 process = _start(previous, install_root, state_dir, config)
 
         exit_code = process.wait()
-        if exit_code == 75 and pending_path.is_file():
+        # 75 is "start me again": for an update waiting to be switched to, or a
+        # server change the worker asked for.
+        if exit_code == 75 and (pending_path.is_file() or restart_path.is_file()):
+            restart_path.unlink(missing_ok=True)
             continue
         return exit_code
 

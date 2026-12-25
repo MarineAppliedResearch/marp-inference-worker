@@ -12,7 +12,7 @@
 # owns what changes it.
 
 # FastAPI provides the router used to group these endpoints.
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 # Pydantic validates the pause request body.
 from pydantic import BaseModel
@@ -113,6 +113,28 @@ async def control_worker(request: ControlRequest) -> dict[str, object]:
     write_action(action)
     WORKER_STATE.set_operator_action(action)
     return WORKER_STATE.describe()
+
+
+# ServerRequest
+# A new server address for this worker, from the tray's "Change server...".
+class ServerRequest(BaseModel):
+
+    url: str
+
+
+@router.post("/server")
+async def set_server(request: ServerRequest) -> dict[str, object]:
+
+    # Saved where the launcher reads it, then the worker exits for the launcher
+    # to start it again on the new server, where it joins by itself (2026-12-24).
+    from marp_inference_worker.installation.server_change import change_server
+
+    try:
+        return change_server(request.url)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.post("/screen")

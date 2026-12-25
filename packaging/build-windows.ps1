@@ -236,12 +236,15 @@ try {
         -Environment 'MARP_COORDINATOR_URL' -LocalFile 'coordinator-url.txt' `
         -What 'coordinator address' `
         -HowToSet 'It is the address volunteers built from this artifact will contact.'
-    $EnrollmentCode = Resolve-BuildSetting -Provided $EnrollmentCode `
-        -Environment 'MARP_WORKER_ENROLMENT_CODE' -LocalFile 'enrolment-code.txt' `
-        -What 'enrolment code' `
-        -HowToSet 'Seed one with MARP_API scripts/seed-worker-enrolment-code.js --apply.'
-
-    if (-not $SkipEnrollmentCheck) { Assert-EnrollmentCodeAccepted $CoordinatorUrl $EnrollmentCode }
+    # Optional since workers join openly (2026-12-24): an installer with no code
+    # joins whichever server it is pointed at. A code, when one is set, is checked.
+    if (-not $EnrollmentCode) {
+        $EnrollmentCode = [Environment]::GetEnvironmentVariable('MARP_WORKER_ENROLMENT_CODE')
+        $CodeFile = Join-Path $Repository '.marp\local\enrolment-code.txt'
+        if (-not $EnrollmentCode -and (Test-Path -LiteralPath $CodeFile)) { $EnrollmentCode = (Get-Content -LiteralPath $CodeFile -Raw).Trim() }
+    }
+    if ($EnrollmentCode -and -not $SkipEnrollmentCheck) { Assert-EnrollmentCodeAccepted $CoordinatorUrl $EnrollmentCode }
+    if (-not $EnrollmentCode) { Write-Host 'No enrolment code: workers from this installer join the server openly.' }
     if (-not $Version) {
         $ProjectText = Get-Content -LiteralPath (Join-Path $Repository 'pyproject.toml') -Raw
         $Version = [regex]::Match($ProjectText, '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
@@ -409,9 +412,10 @@ try {
             'asset is the innosetup-*.exe on https://github.com/jrsoftware/issrc/releases. ' +
             'Silent install: /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART /SP-')
     }
+    $CodeDefine = if ($EnrollmentCode) { @("/DEnrollmentCode=$EnrollmentCode") } else { @() }
     & $IsccPath "/DPayloadDir=$Payload" "/DOutputDir=$InstallerDir" "/DWorkerVersion=$Version" `
         "/DWorkerRevision=$WorkerRevision" `
-        "/DCoordinatorUrl=$CoordinatorUrl" "/DEnrollmentCode=$EnrollmentCode" `
+        "/DCoordinatorUrl=$CoordinatorUrl" @CodeDefine `
         (Join-Path $PSScriptRoot 'windows-installer.iss')
     Assert-LastExit 'Building the one-click installer'
     $Installers = @(Get-ChildItem -LiteralPath $InstallerDir -Filter '*.exe')

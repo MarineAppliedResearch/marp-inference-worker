@@ -20,6 +20,7 @@ import os
 
 # threading runs the job loop beside the API server.
 import threading
+import time
 
 # Path types the state directory.
 from pathlib import Path
@@ -63,19 +64,22 @@ def build_runner(screen_mode: str = "window", slot_count: int | None = None):
     state_dir = Path(os.environ.get(_STATE_DIR_ENV) or (Path("data") / "worker"))
 
     # One token configures the worker.
+    # And one address to reach MARP at.
+    coordinator_url = os.environ.get(_COORDINATOR_ENV)
+    if not coordinator_url:
+        raise RuntimeError(f"{_COORDINATOR_ENV} is not set")
+
     service_token = os.environ.get(_TOKEN_ENV)
     if not service_token:
         from marp_inference_worker.installation.activation import credential_path
         from marp_inference_worker.installation.credential_store import load
 
+        # Join the server first if this worker has no credential for it: nobody
+        # handles tokens (2026-12-24). Waits for a server that is not up yet.
+        join_until_joined(coordinator_url, state_dir)
         service_token = load(credential_path(state_dir))
     if not service_token:
         raise RuntimeError("this worker is not activated")
-
-    # And one address to reach MARP at.
-    coordinator_url = os.environ.get(_COORDINATOR_ENV)
-    if not coordinator_url:
-        raise RuntimeError(f"{_COORDINATOR_ENV} is not set")
 
     # Build the client and the runner.
     client = CoordinatorClient(base_url=coordinator_url, service_token=service_token)
@@ -95,6 +99,24 @@ def build_runner(screen_mode: str = "window", slot_count: int | None = None):
     WORKER_STATE.set_screen_mode(screen_mode)
 
     return runner
+
+
+# join_until_joined()
+# Joins the server when this worker has no credential for it, retrying until it can.
+# Inputs: the server's address and the state directory. Output: none.
+# A volunteer's computer starts before anybody checks the server is up, so a
+# refused or unreachable join waits and tries again rather than ending the worker.
+def join_until_joined(coordinator_url: str, state_dir: Path, wait_s: float = 30.0) -> None:
+
+    from marp_inference_worker.installation.activation import activate, needs_activation
+
+    while needs_activation(coordinator_url, state_dir):
+        try:
+            result = activate(coordinator_url, None, state_dir)
+            print(f"Joined {coordinator_url} as worker {result['worker_id']}", flush=True)
+        except Exception as error:
+            print(f"Could not join {coordinator_url} yet ({type(error).__name__}: {error}); trying again", flush=True)
+            time.sleep(wait_s)
 
 
 # start_worker()
@@ -141,24 +163,32 @@ def main() -> None:
         help="how many jobs to run at once; omit to decide from this machine",
     )
     parser.add_argument("--activate-code-file", help=argparse.SUPPRESS)
+    parser.add_argument("--activate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--coordinator-url", help=argparse.SUPPRESS)
     parser.add_argument("--state-dir", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.activate_code_file:
-        from marp_inference_worker.installation.activation import activate
+    if args.activate_code_file or args.activate:
+        from marp_inference_worker.installation.activation import activate, needs_activation
 
-        code_path = Path(args.activate_code_file)
+        code_path = Path(args.activate_code_file) if args.activate_code_file else None
         try:
             coordinator = args.coordinator_url or os.environ.get(_COORDINATOR_ENV)
             if not coordinator:
                 raise RuntimeError("coordinator URL is required for activation")
             state_dir = Path(args.state_dir or os.environ.get(_STATE_DIR_ENV) or (Path("data") / "worker"))
             # Written by the installer, so it may carry a byte-order mark; left in, it would
-            # become part of the code and enrolment would be refused.
-            activate(coordinator, code_path.read_text(encoding="utf-8-sig").strip(), state_dir)
+            # become part of the code and enrolment would be refused. No file joins openly.
+            code = code_path.read_text(encoding="utf-8-sig").strip() if code_path and code_path.is_file() else None
+            # Already joined to this server: nothing to do, so setup can always call this.
+            if needs_activation(coordinator, state_dir):
+                result = activate(coordinator, code or None, state_dir)
+                print(f"Joined {coordinator} as worker {result['worker_id']}", flush=True)
+            else:
+                print(f"Already joined to {coordinator}", flush=True)
         finally:
-            code_path.unlink(missing_ok=True)
+            if code_path:
+                code_path.unlink(missing_ok=True)
         return
 
     # uvicorn serves the operator API.

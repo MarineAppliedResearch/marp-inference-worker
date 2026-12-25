@@ -155,6 +155,22 @@ def get_gpu_telemetry() -> dict[str, Any] | None:
     return {"devices": devices, **sampled}
 
 
+# read_gpu_load()
+# How busy this machine's GPUs are now, for deciding how many jobs to run.
+# Inputs: none.
+# Output: (mean utilisation percent across cards, least free memory in bytes on
+# any card), or None when there is no NVIDIA GPU or it reports nothing.
+# Only the two numbers the slot rule needs, so it can be read every second.
+def read_gpu_load() -> tuple[float, int] | None:
+
+    devices = _get_nvidia_resources().get("devices") or []
+    busy = [d.get("gpu_utilization_percent") for d in devices if d.get("gpu_utilization_percent") is not None]
+    free = [d.get("memory_free_bytes") for d in devices if d.get("memory_free_bytes") is not None]
+    if not busy or not free:
+        return None
+    return sum(busy) / len(busy), min(free)
+
+
 # Build one coordinator-friendly resource snapshot for this worker.
 # Inputs: none.
 # Outputs: JSON-serializable dictionary of system resource metrics.

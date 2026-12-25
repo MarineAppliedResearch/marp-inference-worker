@@ -73,7 +73,7 @@ from marp_inference_worker.models.model_spec import ArtifactSpec, ModelSpec
 
 # Hardware discovery, so capabilities are discovered and not configured.
 from marp_inference_worker.system import device as device_module
-from marp_inference_worker.system.resource_monitor import get_gpu_telemetry, get_system_resources
+from marp_inference_worker.system.resource_monitor import get_gpu_telemetry, get_system_resources, read_gpu_load
 
 # The reduction registry, reported in capabilities.
 from marp_inference_worker.reduction import keyframes as keyframe_reduction
@@ -210,20 +210,30 @@ _VRAM_PER_JOB_BYTES = 1536 * 1024 * 1024
 _MAX_DERIVED_SLOTS = 16
 
 
-# How much more total throughput one more job must buy to be kept.
+# How busy the GPU may be, on average, and still be given another job (percent).
 #
-# Jobs share the card, the CPU and the disk, so a job added past the point
-# where they contend makes each slower and the total no higher. Five per cent
-# is above the noise between two readings of the same mix of jobs.
-_SLOT_GAIN_NEEDED = 1.05
+# The goal is a card that is never idle (Isaac, 2026-12-24: "as close to 100%
+# utilization as possible"). Utilisation is a share of time some kernel was
+# running, so it is the same measure whatever mix of models is running -- frames
+# per second was not: a habitat job samples sparse frames and read several times
+# faster than a tracking job, so the total jumped with the mix, not the load.
+# Below 100 because one more job past saturation only queues behind the others.
+_GPU_BUSY_TARGET = 90.0
 
 
-# How long to stay below a slot count that did not pay, in seconds.
+# Free GPU memory to keep in hand before taking another job, in bytes.
 #
-# The mix of models and videos changes from job to job, so a count that did not
-# pay now may pay later; trying again every fifteen minutes finds out without
-# spending most of the time over-committed.
-_SLOT_HOLD_S = 900.0
+# A job that cannot get memory fails outright, which costs more than the idle
+# capacity it was meant to use.
+_GPU_MEMORY_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+# Free GPU memory below which a job is given back, in bytes.
+_GPU_MEMORY_FLOOR_BYTES = 1024 * 1024 * 1024
+
+
+# How often to read the GPU between decisions, in seconds.
+_GPU_SAMPLE_INTERVAL_S = 1.0
 
 
 # How long between slot decisions, in seconds.
@@ -467,16 +477,10 @@ class JobRunner:
         # followed by enough running time to see its effect.
         self._last_slot_decision_at = 0.0
 
-        # Total frames per second measured at each slot count, so one more job can
-        # be judged against what the count below it achieved.
-        self._throughput_at: dict[int, float] = {}
-
-        # No growing past a count that did not pay, until this monotonic time.
-        self._slot_hold_until = 0.0
-
-        # Each running job's last (frames done, seconds elapsed), so its rate is
-        # measured over the last interval rather than averaged over its whole run.
-        self._progress_seen: dict[int, tuple[float, float]] = {}
+        # GPU readings since the last decision: (utilisation %, least free bytes).
+        # Averaged at each decision, so one busy or idle second does not decide.
+        self._gpu_samples: list[tuple[float, int]] = []
+        self._last_gpu_sample_at = 0.0
 
         # Publish the starting figure straight away. Left until the first
         # decision, `/status` fell back to the ceiling and reported three free
@@ -789,65 +793,63 @@ class JobRunner:
         return self._live_slot_count() - len(self._jobs_by_slot) - len(self._preparing)
 
     # _live_slot_count()
-    # How many jobs to run at once: as many as keep raising total throughput.
-    # Inputs: none; reads the running jobs.
+    # How many jobs to run at once: enough to keep the GPU busy.
+    # Inputs: none; reads the running jobs and the GPU.
     # Output: between 1 and the configured slot count.
     #
-    # **Measured, not derived.** One more job is taken on while the total frames
-    # per second across every job keeps rising; when the job last added bought
-    # less than `_SLOT_GAIN_NEEDED`, it is given back and the count holds for
-    # `_SLOT_HOLD_S`. There is no real-time target: a window shows whatever speed
-    # the work runs at (Isaac, 2026-12-24). A count is judged only when every slot
-    # is busy and past its warm-up -- fewer jobs than slots says something about
-    # the queue, not the machine.
+    # **Measured, not derived.** The GPU is read about once a second; at each
+    # decision, with every slot busy and past its warm-up, one more job is taken
+    # on while the card averaged under `_GPU_BUSY_TARGET` and has
+    # `_GPU_MEMORY_RESERVE_BYTES` free, and one is given back when free memory
+    # falls under `_GPU_MEMORY_FLOOR_BYTES`. There is no real-time target: a window
+    # shows whatever speed the work runs at (Isaac, 2026-12-24). A machine whose
+    # GPU reports nothing holds where it is.
     def _live_slot_count(self) -> int:
 
-        # One decision per interval. This is called from the poll, which runs
-        # several times a second.
         now = time.monotonic()
 
+        # Read the GPU about once a second; the poll calls this many times a second.
+        if now - self._last_gpu_sample_at >= _GPU_SAMPLE_INTERVAL_S:
+            self._last_gpu_sample_at = now
+            try:
+                reading = read_gpu_load()
+            except Exception:
+                reading = None
+            if reading is not None:
+                self._gpu_samples.append(reading)
+
+        # One decision per interval, so each is followed by enough running time to
+        # see its effect.
         if now - self._last_slot_decision_at < _SLOT_DECISION_INTERVAL_S:
             return self._effective_slots
 
-        rates = []
-        seen = {}
+        # Every slot busy and past its warm-up: an idle slot says the queue is
+        # short, and a job loading its model leaves the card idle for a reason
+        # more jobs would not fix. Readings taken meanwhile describe neither.
+        warmed = 0
         for job in self._jobs_by_slot.values():
             progress = job.current_progress()
-            done = float(progress.get("done") or 0)
-            elapsed = float(progress.get("elapsed_s") or 0)
-            if elapsed <= _SLOT_WARMUP_S or not done:
-                continue
-            seen[id(job)] = (done, elapsed)
-            # Over the last interval when the job was seen before, so a slow start
-            # does not hide how fast it runs now; over its whole run otherwise.
-            before = self._progress_seen.get(id(job))
-            if before and elapsed > before[1]:
-                rates.append((done - before[0]) / (elapsed - before[1]))
-            else:
-                rates.append(done / elapsed)
-        self._progress_seen = seen
-
-        # Nothing measurable, or a slot idle or warming: no decision, and the clock
-        # is not started -- a decision needs a full measurement behind it.
-        if not rates or len(rates) < self._effective_slots:
+            if float(progress.get("elapsed_s") or 0) > _SLOT_WARMUP_S and progress.get("done"):
+                warmed += 1
+        if warmed < self._effective_slots or not self._gpu_samples:
+            if warmed < self._effective_slots:
+                self._gpu_samples = []
             return self._effective_slots
 
         self._last_slot_decision_at = now
-        total = sum(rates)
-        self._throughput_at[self._effective_slots] = total
-        below = self._throughput_at.get(self._effective_slots - 1)
+        busy = sum(sample[0] for sample in self._gpu_samples) / len(self._gpu_samples)
+        free = min(sample[1] for sample in self._gpu_samples)
+        self._gpu_samples = []
 
-        if below is not None and total < below * _SLOT_GAIN_NEEDED and self._effective_slots > 1:
+        if free < _GPU_MEMORY_FLOOR_BYTES and self._effective_slots > 1:
             self._effective_slots -= 1
-            self._slot_hold_until = now + _SLOT_HOLD_S
-            # Readings above the new count describe a mix of jobs that has gone.
-            self._throughput_at = {k: v for k, v in self._throughput_at.items() if k <= self._effective_slots}
             self._state.note_error(
-                f"{self._effective_slots + 1} jobs ran {total:.0f} f/s against {below:.0f} f/s for "
-                f"{self._effective_slots}; taking {self._effective_slots} at a time"
+                f"GPU memory down to {free / 2**30:.1f} GB free; taking {self._effective_slots} at a time"
             )
-        elif self._effective_slots < self._slot_count and now >= self._slot_hold_until:
+        elif (busy < _GPU_BUSY_TARGET and free >= _GPU_MEMORY_RESERVE_BYTES
+                and self._effective_slots < self._slot_count):
             self._effective_slots += 1
+            self._state.note_error(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
 
         # Publish it, so `/status` reports free slots against what the worker
         # will actually take rather than against the ceiling.

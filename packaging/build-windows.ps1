@@ -412,11 +412,14 @@ try {
             'asset is the innosetup-*.exe on https://github.com/jrsoftware/issrc/releases. ' +
             'Silent install: /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART /SP-')
     }
-    $CodeDefine = if ($EnrollmentCode) { @("/DEnrollmentCode=$EnrollmentCode") } else { @() }
-    & $IsccPath "/DPayloadDir=$Payload" "/DOutputDir=$InstallerDir" "/DWorkerVersion=$Version" `
-        "/DWorkerRevision=$WorkerRevision" `
-        "/DCoordinatorUrl=$CoordinatorUrl" @CodeDefine `
-        (Join-Path $PSScriptRoot 'windows-installer.iss')
+    # One list, so the optional code is an argument or nothing -- never a stray
+    # value Inno Setup reads as a second script name.
+    $IsccArguments = [System.Collections.Generic.List[string]]::new()
+    foreach ($Define in @("/DPayloadDir=$Payload", "/DOutputDir=$InstallerDir", "/DWorkerVersion=$Version",
+            "/DWorkerRevision=$WorkerRevision", "/DCoordinatorUrl=$CoordinatorUrl")) { $IsccArguments.Add($Define) }
+    if ($EnrollmentCode) { $IsccArguments.Add("/DEnrollmentCode=$EnrollmentCode") }
+    $IsccArguments.Add((Join-Path $PSScriptRoot 'windows-installer.iss'))
+    & $IsccPath $IsccArguments.ToArray()
     Assert-LastExit 'Building the one-click installer'
     $Installers = @(Get-ChildItem -LiteralPath $InstallerDir -Filter '*.exe')
     if ($Installers.Count -ne 1) { throw "Expected one installer, found $($Installers.Count)." }

@@ -307,7 +307,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bootstrap-windows.ps1') -Destination $Payload
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'launcher-windows.ps1') -Destination $Payload
-    foreach ($RuntimeLock in @('requirements-windows-cu126.lock.txt', 'requirements-windows-cu128.lock.txt', 'requirements-windows-cpu.lock.txt')) {
+    foreach ($RuntimeLock in @('requirements-windows-cu126.lock.txt', 'requirements-windows-cu128.lock.txt', 'requirements-windows-cu118.lock.txt', 'requirements-windows-cpu.lock.txt')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $RuntimeLock) -Destination $Payload
         if (Select-String -LiteralPath (Join-Path $Payload $RuntimeLock) -Pattern '^\.\s*$' -Quiet) {
             throw "$RuntimeLock must not install the worker project from the current directory."
@@ -321,7 +321,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'vcredist-windows-x64.lock.json') -Destination $Payload
     [ordered]@{
         version = $Version
-        compute_runtimes = @('cu126', 'cu128', 'cpu')
+        compute_runtimes = @('cu126', 'cu128', 'cu118', 'cpu')
         worker_commit = $WorkerCommit
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Payload 'bootstrap-manifest.json') -Encoding utf8
 
@@ -432,7 +432,7 @@ try {
         worker_commit = $WorkerCommit
         bootstrap_size_bytes = $File.Length
         bootstrap_sha256 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        runtimes = @('cu126', 'cu128', 'cpu')
+        runtimes = @('cu126', 'cu128', 'cu118', 'cpu')
         runtime_delivery = 'selected from the machine and downloaded during setup'
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallerDir 'build-manifest.json') -Encoding utf8
     Write-Host "Built $($File.FullName) ($($File.Length) bytes)"

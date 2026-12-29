@@ -1,0 +1,38 @@
+# The worker source is installed separately from the packaged source archive.
+# Keep this input to third-party runtime dependencies only: a bare `.` would
+# resolve against PowerShell's launch directory on a volunteer computer.
+fastapi
+uvicorn[standard]
+pydantic
+httpx
+ultralytics==8.4.145
+opencv-python
+psutil
+nvidia-ml-py
+loguru
+scipy
+lap
+cython-bbox
+cython
+filterpy
+# The habitat substrate model (MARP_API#287), pinned as in pyproject.toml.
+timm==1.0.30
+safetensors==0.8.0
+# The system-tray icon the volunteer controls the worker from (#57), and the
+# library that draws its bitmap. Pillow already arrives through ultralytics;
+# it is named here because tray.py imports it directly, and a dependency you
+# import is one you declare rather than one you inherit.
+pystray
+pillow
+pyinstaller==6.22.2
+#
+# torch 2.7.1, the one variant that is not on the pool's 2.11.0, deliberately.
+# It is the newest torch built for CUDA 11.8, and CUDA 12 cannot use a driver
+# older than 525. Without this a volunteer with an older driver and a good card
+# ran on the processor.
+#
+# Every other version matches the cu126 lock. To regenerate, copy that lock over
+# this one, delete its torch and torchvision entries, then compile: entries left
+# in keep the hashes of the cu126 files.
+torch==2.7.1+cu118
+torchvision==0.22.1+cu118

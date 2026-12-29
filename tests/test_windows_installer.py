@@ -27,6 +27,9 @@ import pytest
 # The installer script, two levels up from this file.
 _SCRIPT = Path(__file__).resolve().parent.parent / "packaging" / "windows-installer.iss"
 
+# The setup script the installer runs once its payload is unpacked.
+_BOOTSTRAP = _SCRIPT.parent / "bootstrap-windows.ps1"
+
 
 # _inno_fields()
 # Splits one Inno Setup section line into its named parameters.
@@ -162,3 +165,68 @@ def test_powershell_finds_the_launcher_from_every_shortcut(tmp_path, section, fi
     screen = value if flag == "-Screen" else ""
     control = value if flag == "-Control" else ""
     assert record.read_text(encoding="utf-8-sig").strip() == f"screen={screen} control={control}"
+
+
+# _read_version_with_setup()
+# Runs the setup script's own Get-FileVersion on a file, in the real PowerShell.
+# Inputs: a working folder, and the version text the file carries (None for no file).
+# Output: what the function returned, as text; empty when it returned nothing.
+#
+# The function is lifted out of the script by PowerShell's parser, so the test runs
+# the shipped code without running setup.
+def _read_version_with_setup(folder: Path, version_text: str | None) -> str:
+
+    library = folder / "runtime.dll"
+    script = folder / "read-version.ps1"
+    build = ""
+    if version_text is not None:
+        source = f'[assembly: System.Reflection.AssemblyFileVersion("{version_text}")] public class Stub {{}}'
+        build = f"Add-Type -TypeDefinition '{source}' -OutputAssembly '{library}' -OutputType Library -IgnoreWarnings\n"
+
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "Set-StrictMode -Version Latest\n"
+        f"$Ast = [Management.Automation.Language.Parser]::ParseFile('{_BOOTSTRAP}', [ref]$null, [ref]$null)\n"
+        "$Found = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and "
+        "$args[0].Name -eq 'Get-FileVersion' }, $true)\n"
+        "Invoke-Expression $Found.Extent.Text\n"
+        f"{build}"
+        f"$Version = Get-FileVersion '{library}'\n"
+        "if ($Version) { \"$($Version.GetType().Name) $Version\" }\n",
+        encoding="utf-8-sig",
+    )
+
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    completed = subprocess.run(
+        [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
+# test_setup_reads_a_version_whose_text_is_not_a_number()
+# Verifies setup reads the runtime's version whatever words follow it.
+# Inputs: tmp_path, the version text in the file, and the version expected back.
+# Output: pytest pass/fail result.
+#
+# Visual C++ 14.13 carries "built by: VCTOOLSREL" after its number, and setup stopped
+# at stage 2 of 8 on the machine that had it.
+@pytest.mark.skipif(sys.platform != "win32", reason="the setup script runs in Windows PowerShell")
+@pytest.mark.parametrize("version_text, expected", [
+    ("14.13.26118.0 built by: VCTOOLSREL", "Version 14.13.26118.0"),
+    ("14.44.35211.0", "Version 14.44.35211.0"),
+    (None, ""),
+])
+def test_setup_reads_a_version_whose_text_is_not_a_number(tmp_path, version_text, expected) -> None:
+
+    assert _read_version_with_setup(tmp_path, version_text) == expected
+
+
+# test_setup_never_parses_a_version_from_its_text()
+# Verifies no line of the setup script reads the free-form FileVersion text again.
+# Inputs: none.
+# Output: pytest pass/fail result.
+def test_setup_never_parses_a_version_from_its_text() -> None:
+
+    assert "VersionInfo.FileVersion" not in _BOOTSTRAP.read_text(encoding="utf-8")

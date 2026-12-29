@@ -53,6 +53,18 @@ function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# Get-FileVersion()
+# Reads a file's version from its numeric fields, never from its version text.
+# Inputs: a path. Output: a [version], or $null when the file is absent.
+#
+# The text is free-form: Visual C++ 14.13 reads "14.13.26118.0 built by:
+# VCTOOLSREL", which [version] refuses, and that ended setup at stage 2.
+function Get-FileVersion([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $Info = (Get-Item -LiteralPath $Path).VersionInfo
+    New-Object Version $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart
+}
+
 function Get-VerifiedArchive($Lock, [string]$Destination) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
     Invoke-WebRequest -Uri $Lock.url -OutFile $Destination -UseBasicParsing
@@ -171,10 +183,7 @@ if ($CheckOnly) {
     # administrator approval, and that is worth knowing before they start.
     $Installed = Join-Path $env:SystemRoot 'System32\msvcp140.dll'
     $Required = [version](Read-Payload 'vcredist-windows-x64.lock.json').file_version
-    $Present = $null
-    if (Test-Path -LiteralPath $Installed) {
-        $Present = [version](Get-Item -LiteralPath $Installed).VersionInfo.FileVersion
-    }
+    $Present = Get-FileVersion $Installed
     if ($Present -and $Present -ge $Required) {
         Write-Host "Visual C++ runtime $Present is present; setup will not need administrator approval."
     } else {
@@ -227,10 +236,7 @@ Write-Stage 2 'Checking the Microsoft Visual C++ runtime...'
 $RedistributableLock = Read-Payload 'vcredist-windows-x64.lock.json'
 $InstalledRuntime = Join-Path $env:SystemRoot 'System32\msvcp140.dll'
 $RequiredVersion = [version]$RedistributableLock.file_version
-$InstalledVersion = $null
-if (Test-Path -LiteralPath $InstalledRuntime) {
-    $InstalledVersion = [version](Get-Item -LiteralPath $InstalledRuntime).VersionInfo.FileVersion
-}
+$InstalledVersion = Get-FileVersion $InstalledRuntime
 if ($InstalledVersion -and $InstalledVersion -ge $RequiredVersion) {
     Write-Host "Visual C++ runtime $InstalledVersion is already present."
 } else {

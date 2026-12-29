@@ -9,6 +9,9 @@
 #
 # What belongs here: anything about what the Windows installer puts on a machine.
 
+# json writes the small files an installed worker is started from.
+import json
+
 # os.environ finds the Windows system directory Inno Setup calls {sys}.
 import os
 
@@ -17,6 +20,9 @@ import subprocess
 
 # sys says whether this machine has a PowerShell to run.
 import sys
+
+# venv makes the stand-in runtime the launcher starts.
+import venv
 
 # Path finds the script from this file.
 from pathlib import Path
@@ -272,3 +278,46 @@ def test_setup_asks_the_driver_when_nvidia_smi_cannot_say(tmp_path, printed, exp
     )
 
     assert answer == expected
+
+
+# test_an_installed_worker_shows_its_own_watch_page()
+# Verifies the launcher leaves the worker to serve the watch page it ships.
+# Inputs: tmp_path.
+# Output: pytest pass/fail result.
+#
+# The launcher pointed the window at the video player's own page, which draws the job
+# number and nothing else. The worker's page, with the project, dive and line on it,
+# was installed beside it and never opened. The real launcher runs here, against a
+# stand-in worker that records which page it was told to use.
+@pytest.mark.skipif(sys.platform != "win32", reason="the launcher is Windows PowerShell")
+def test_an_installed_worker_shows_its_own_watch_page(tmp_path) -> None:
+
+    # An install as setup leaves it: the launcher, its two settings files and a runtime.
+    (tmp_path / "launcher.ps1").write_bytes((_SCRIPT.parent / "launcher-windows.ps1").read_bytes())
+    (tmp_path / "active.json").write_text(json.dumps({"release": "test"}), encoding="utf-8")
+    (tmp_path / "config.json").write_text(
+        json.dumps({"coordinator_url": "https://marp.invalid", "api_port": 8010}), encoding="utf-8")
+    venv.create(tmp_path / "versions" / "test" / "runtime", with_pip=False)
+
+    # A stand-in for the worker's launcher module, found ahead of the real one.
+    record = tmp_path / "page.txt"
+    package = tmp_path / "stand-in" / "marp_inference_worker" / "installation"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "launcher.py").write_text(
+        "import os, pathlib\n"
+        f"pathlib.Path({str(record)!r}).write_text(os.environ.get('MARP_PLAYER_HOST_DIR', 'its own'))\n",
+        encoding="utf-8",
+    )
+
+    environment = {key: value for key, value in os.environ.items() if key != "MARP_PLAYER_HOST_DIR"}
+    environment["PYTHONPATH"] = str(tmp_path / "stand-in")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    completed = subprocess.run(
+        [str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "launcher.ps1")],
+        capture_output=True, text=True, timeout=60, env=environment,
+    )
+
+    assert record.is_file(), completed.stderr
+    assert record.read_text() == "its own"

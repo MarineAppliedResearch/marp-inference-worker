@@ -1028,6 +1028,29 @@ def test_every_element_the_page_reaches_for_exists_on_it() -> None:
     assert wanted <= declared, f"the page reaches for ids it does not have: {sorted(wanted - declared)}"
 
 
+# test_the_bottom_line_says_what_is_being_worked_on()
+# Verifies the job number sits with the project, dive and line it belongs to.
+# Inputs: none.
+# Output: pytest pass/fail result.
+#
+# A job number alone means nothing to somebody glancing at the machine.
+def test_the_bottom_line_says_what_is_being_worked_on() -> None:
+    import re
+
+    markup = (WatchDisplay._packaged_player_root() / "live.html").read_text(encoding="utf-8")
+    footer = markup.split('<div id="footer">', 1)[1].split("</div>", 1)[0]
+
+    # In this order, so the line reads from the job outwards.
+    shown = [name for name in re.findall(r'id="([^"]+)"', footer)
+             if name in ("job", "project", "dive", "line")]
+    assert shown == ["job", "project", "dive", "line"]
+
+    # Each is filled from the field that carries it.
+    assert "setText('job', packet.job_id)" in markup
+    for name in ("project", "dive", "line"):
+        assert f"setText('{name}', context.{name})" in markup
+
+
 # test_the_window_fetches_nothing_it_cannot_use()
 # Verifies the display surface does no background networking (#65 R4).
 # Inputs: none.

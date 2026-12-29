@@ -189,7 +189,7 @@ if ($CheckOnly) {
 }
 
 if (-not $CoordinatorUrl) { throw 'A coordinator address is required to install.' }
-if (-not $ActivationCodeFile) { throw 'An activation code file is required to install.' }
+# No activation code file is the normal case now: the worker joins the server openly (2026-12-24).
 
 $BootstrapManifest = Read-Payload 'bootstrap-manifest.json'
 
@@ -382,13 +382,20 @@ $env:MARP_WORKER_STATE_DIR = $StateRoot
 Write-Stage 7 'Connecting this computer to MARP...'
 $CredentialPath = Join-Path $StateRoot 'worker-credential.dpapi'
 $IdentityPath = Join-Path $StateRoot 'worker-identity.json'
-if ((Test-Path -LiteralPath $CredentialPath) -and (Test-Path -LiteralPath $IdentityPath)) {
-    Write-Host 'This computer is already enrolled; reusing its protected worker credential.'
-    Remove-Item -LiteralPath $ActivationCodeFile -Force -ErrorAction SilentlyContinue
-} else {
-    & $Python -m marp_inference_worker.worker_main --activate-code-file $ActivationCodeFile `
-        --coordinator-url $CoordinatorUrl --state-dir $StateRoot
-    if ($LASTEXITCODE -ne 0) { throw 'Worker activation failed.' }
+# Joins the server unless this computer already has a credential for that same
+# server; a different server than before means joining again. A server that is
+# not reachable now does not fail setup: the worker joins by itself when it starts.
+$ActivateArguments = @('-m', 'marp_inference_worker.worker_main', '--activate',
+    '--coordinator-url', $CoordinatorUrl, '--state-dir', $StateRoot)
+if ($ActivationCodeFile -and (Test-Path -LiteralPath $ActivationCodeFile)) {
+    $ActivateArguments += @('--activate-code-file', $ActivationCodeFile)
+}
+# Stderr from Python must not end setup under 'Stop'; the exit code is the answer.
+$Previous = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try { & $Python @ActivateArguments } finally { $ErrorActionPreference = $Previous }
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Could not reach $CoordinatorUrl to join it now; the worker will join when it starts." -ForegroundColor Yellow
 }
 
 # Say what enrolling produced, rather than leaving a silent stage.

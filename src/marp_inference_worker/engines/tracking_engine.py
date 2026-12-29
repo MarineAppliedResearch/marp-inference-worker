@@ -15,6 +15,7 @@
 
 # json writes the results file, one observation per line.
 import json
+import threading
 
 # time measures how long an attempt actually took, which the coordinator records
 # and the dashboard shows (#62).
@@ -39,6 +40,7 @@ from marp_inference_worker.engines.ultralytics_engine import UltralyticsEngine
 
 # Frame-range decoding, one frame at a time.
 from marp_inference_worker.media.frame_range_reader import iter_frame_range, open_video
+from marp_inference_worker.media.frame_prefetch import prefetch
 
 # The keyframe reduction registry, so the spec chooses the rule.
 from marp_inference_worker.reduction import keyframes as keyframe_reduction
@@ -64,6 +66,14 @@ from marp_inference_worker.system.device import cuda_device_count, resolve_devic
 # Per-frame reporting would be one event per frame, which for an hour of video at
 # 30fps is 108,000 events. Every 30 frames is about one per second of video.
 _PROGRESS_EVERY_FRAMES = 30
+
+
+# How many decoded frames may wait ahead of the detector.
+#
+# The next frames are decoded on a thread while the GPU runs the current one, so
+# the card is not idle for every decode (2026-12-24). Eight 1080p frames are
+# about 50 MB, and enough to cover a slow decode without holding a whole range.
+_PREFETCH_FRAMES = 8
 
 # How often the live findings go to MARP, in frames: about a second of video (MARP_API#393).
 _LIVE_EVERY_FRAMES = 25
@@ -616,18 +626,25 @@ class TrackingEngine(BaseEngine):
                 # yields one decoded frame, the detector yields its boxes, and
                 # neither retains what came before (R8).
                 ctx.report_progress(0, expected_frames, "frames", phase="seeking")
+                # Read ahead on a thread, so decoding overlaps detection. The seek
+                # happens on that thread too, so "inferring" is said from this one
+                # when the first frame arrives rather than from the reader.
+                seek_done = threading.Event()
                 frame_stream = iter_frame_range(
                     capture,
                     geometry,
                     start_frame,
                     end_frame,
-                    on_seek_complete=lambda: ctx.report_progress(
-                        0, expected_frames, "frames", phase="inferring"
-                    ),
+                    on_seek_complete=seek_done.set,
                 )
+                frame_stream = prefetch(frame_stream, depth=_PREFETCH_FRAMES)
+                said_inferring = False
                 for frame_detections in self._detector.infer_stream(
                     yolo_model, frame_stream, confidence, predict_options
                 ):
+                    if not said_inferring and seek_done.is_set():
+                        ctx.report_progress(0, expected_frames, "frames", phase="inferring")
+                        said_inferring = True
                     frame = frame_detections.frame
                     detections = frame_detections.detections
                     detections_seen += len(detections)

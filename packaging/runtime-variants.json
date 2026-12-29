@@ -25,6 +25,18 @@
       "torch_backend": "cu126"
     },
     {
+      "name": "cu118",
+      "lock": "requirements-windows-cu118.lock.txt",
+      "torch_version": "2.7.1",
+      "minimum_compute_capability": 5.0,
+      "maximum_compute_capability": 9.9,
+      "minimum_driver_version": 452.39,
+      "driver_floor_verified": false,
+      "architectures": "sm_50 sm_60 sm_61 sm_70 sm_75 sm_80 sm_86 sm_90",
+      "note": "The same cards as cu126 on a driver too old for CUDA 12, so a volunteer does not have to update it. Its torch is 2.7.1, the newest built for CUDA 11.8, and that is the one exception to one version across the pool: an older torch on the GPU is worth more than the newer one on the processor. Measured live on an RTX 2070 SUPER (capability 7.5) at driver 457.85. The floor is NVIDIA's published minimum for CUDA 11 on Windows and has not been tested.",
+      "torch_backend": "cu118"
+    },
+    {
       "name": "cpu",
       "lock": "requirements-windows-cpu.lock.txt",
       "minimum_compute_capability": 0.0,

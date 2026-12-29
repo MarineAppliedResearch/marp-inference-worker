@@ -94,6 +94,40 @@ function Stop-InstalledProcesses {
 # download.
 $RuntimeTable = Read-Payload 'runtime-variants.json'
 
+# Get-DriverCapability()
+# Asks the NVIDIA driver itself what the first GPU can do.
+# Inputs: none. Output: text such as "7.5", or $null when the driver cannot say.
+function Get-DriverCapability {
+    try {
+        Add-Type -Namespace Marp -Name NvCuda -MemberDefinition @'
+[DllImport("nvcuda.dll")] public static extern int cuInit(uint flags);
+[DllImport("nvcuda.dll")] public static extern int cuDeviceGet(out int device, int ordinal);
+[DllImport("nvcuda.dll")] public static extern int cuDeviceGetAttribute(out int value, int attribute, int device);
+'@
+        $Device = 0; $Major = 0; $Minor = 0
+        if ([Marp.NvCuda]::cuInit(0) -ne 0) { return $null }
+        if ([Marp.NvCuda]::cuDeviceGet([ref]$Device, 0) -ne 0) { return $null }
+        # 75 and 76 are the major and minor compute capability in NVIDIA's cuda.h.
+        if ([Marp.NvCuda]::cuDeviceGetAttribute([ref]$Major, 75, $Device) -ne 0) { return $null }
+        if ([Marp.NvCuda]::cuDeviceGetAttribute([ref]$Minor, 76, $Device) -ne 0) { return $null }
+        return "$Major.$Minor"
+    } catch {
+        return $null
+    }
+}
+
+# Get-ComputeCapability()
+# Reads the first GPU's compute capability.
+# Inputs: none. Output: text such as "7.5", or $null when nothing can say.
+#
+# An older nvidia-smi does not know the compute_cap field and prints a sentence
+# in its place, so anything but a number is not an answer and the driver is asked.
+function Get-ComputeCapability {
+    $Text = "$(& nvidia-smi.exe --query-gpu=compute_cap --format=csv,noheader,nounits | Select-Object -First 1)".Trim()
+    if ($Text -match '^\d+\.\d+$') { return $Text }
+    return Get-DriverCapability
+}
+
 # Chooses the runtime from what this computer has.
 #
 # Three facts, read from the machine: is there an NVIDIA GPU, what capability
@@ -110,7 +144,7 @@ function Select-Variant {
         return @{ Variant = $Cpu; Reason = 'no NVIDIA driver is present' }
     }
 
-    $CapabilityText = (& nvidia-smi.exe --query-gpu=compute_cap --format=csv,noheader,nounits | Select-Object -First 1)
+    $CapabilityText = Get-ComputeCapability
     $DriverText = (& nvidia-smi.exe --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1)
     if (-not $CapabilityText -or -not $DriverText) {
         return @{ Variant = $Cpu; Reason = 'the GPU did not report a usable capability' }
@@ -208,6 +242,9 @@ $Variant = $Selection.Variant
 if (-not $Variant) { throw 'No runtime could be selected for this computer.' }
 $ComputeRuntime = $Variant.name
 $RequirementsLock = $Variant.lock
+# The table's version unless the variant carries its own, as cu118 must.
+$TorchVersion = $RuntimeTable.torch_version
+if ($Variant.PSObject.Properties.Name -contains 'torch_version') { $TorchVersion = $Variant.torch_version }
 Write-Host "Selected the $ComputeRuntime runtime, because $($Selection.Reason)."
 if ($ComputeRuntime -eq 'cpu') {
     Write-Host 'MARP will run on the processor. This is much slower than a GPU but still useful.'
@@ -358,7 +395,7 @@ foreach ($Sid in @('*S-1-15-2-1', '*S-1-15-2-2')) {
     platform = 'windows'
     architecture = 'x86_64'
     compute_runtime = $ComputeRuntime
-    torch_version = $RuntimeTable.torch_version
+    torch_version = $TorchVersion
     entrypoint = 'runtime/Scripts/marp-worker.exe'
     # The commit this build came from, carried through from the payload so the
     # INSTALLED worker can name it. Without this an installed worker has no

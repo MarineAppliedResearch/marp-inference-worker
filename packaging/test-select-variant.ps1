@@ -63,6 +63,13 @@ $Cases = @(
     @{ Name = 'no NVIDIA driver present';       Cap = '';     Driver = '';       Smi = $false; Expect = 'cpu' }
     @{ Name = 'nvidia-smi answers nothing';     Cap = '';     Driver = '520.00'; Smi = $true;  Expect = 'cpu' }
 
+    # A driver too old for CUDA 12 still gets the GPU, through cu118.
+    @{ Name = 'VP2 RTX 2070 SUPER, 2021 driver'; Cap = '7.5'; Driver = '457.85'; Smi = $true;  Expect = 'cu118' }
+    @{ Name = 'GTX 1060 on an old driver';      Cap = '6.1';  Driver = '460.89'; Smi = $true;  Expect = 'cu118' }
+    @{ Name = 'just below the CUDA 12 floor';   Cap = '7.5';  Driver = '522.30'; Smi = $true;  Expect = 'cu118' }
+    @{ Name = 'just below the CUDA 11 floor';   Cap = '7.5';  Driver = '452.06'; Smi = $true;  Expect = 'cpu' }
+    @{ Name = 'Kepler, older than any runtime'; Cap = '3.5';  Driver = '457.85'; Smi = $true;  Expect = 'cpu' }
+
     # A driver too old for anything we ship falls back rather than installing a
     # runtime that cannot see the card.
     @{ Name = 'Turing on an ancient driver';    Cap = '7.5';  Driver = '450.00'; Smi = $true;  Expect = 'cpu' }
@@ -93,7 +100,16 @@ function Test-ThisMachine {
         return $true
     }
 
-    $Capability = (& nvidia-smi.exe --query-gpu=compute_cap --format=csv,noheader,nounits | Select-Object -First 1).Trim()
+    # The bootstrap's own reader, lifted out of the script, so an old driver is
+    # read here exactly as setup reads it.
+    $Bootstrap = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot 'bootstrap-windows.ps1'), [ref]$null, [ref]$null)
+    foreach ($Name in @('Get-DriverCapability', 'Get-ComputeCapability')) {
+        $Found = $Bootstrap.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $args[0].Name -eq $Name }, $true)
+        . ([scriptblock]::Create($Found.Extent.Text))
+    }
+    $Capability = Get-ComputeCapability
     $Driver = (& nvidia-smi.exe --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1).Trim()
     $Name = (& nvidia-smi.exe --query-gpu=name --format=csv,noheader | Select-Object -First 1).Trim()
     $Chosen = Select-VariantFor $Capability $Driver $true

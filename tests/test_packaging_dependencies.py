@@ -19,6 +19,9 @@
 #
 # What belongs here: anything about what the packaged artifact contains.
 
+# json reads the table of runtimes the installer chooses from.
+import json
+
 # tomllib reads pyproject without a dependency of its own (3.11+).
 import tomllib
 
@@ -134,3 +137,43 @@ def test_the_locks_were_regenerated_after_the_inputs_changed(path: Path) -> None
         f"{sorted(missing)}. Re-run the `uv pip compile` command recorded at "
         "the top of the lock file."
     )
+
+
+# The runtimes the Windows installer chooses from.
+_VARIANTS = json.loads((_ROOT / "packaging" / "runtime-variants.json").read_text(encoding="utf-8"))
+
+
+# test_every_windows_runtime_is_packaged_with_the_torch_it_names()
+# Verifies a runtime setup can choose is in the installer, at the version recorded.
+# Inputs: one runtime from the table. Output: pytest pass/fail.
+#
+# The table, the lock and the build script each name the runtimes. One missing from
+# the build fails on the volunteer's machine, after setup has chosen it.
+@pytest.mark.parametrize("variant", _VARIANTS["variants"], ids=lambda v: v["name"])
+def test_every_windows_runtime_is_packaged_with_the_torch_it_names(variant: dict) -> None:
+
+    build = (_ROOT / "packaging" / "build-windows.ps1").read_text(encoding="utf-8")
+    assert f"'{variant['lock']}'" in build
+
+    lock = (_ROOT / "packaging" / variant["lock"]).read_text(encoding="utf-8")
+    torch = next(line for line in lock.splitlines() if line.startswith("torch=="))
+    locked = torch.split("==", 1)[1].split()[0].split("+", 1)[0]
+    assert locked == variant.get("torch_version", _VARIANTS["torch_version"])
+
+
+# test_the_old_driver_runtime_differs_only_in_torch()
+# Verifies cu118 carries the same version of everything else as cu126.
+# Inputs: none. Output: pytest pass/fail.
+# Compiling its lock from nothing takes the newest of every package, and a worker
+# on an old driver would then run different libraries from the rest of the pool.
+def test_the_old_driver_runtime_differs_only_in_torch() -> None:
+
+    def pins(name: str) -> dict[str, str]:
+
+        text = (_ROOT / "packaging" / f"requirements-windows-{name}.lock.txt").read_text(encoding="utf-8")
+        rows = [line.split()[0].split("==") for line in text.splitlines() if line[:1].isalnum()]
+        return {package: version for package, version in rows}
+
+    old, current = pins("cu118"), pins("cu126")
+    assert old.keys() == current.keys()
+    assert {name for name in old if old[name] != current[name]} == {"torch", "torchvision"}

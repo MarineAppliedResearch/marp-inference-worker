@@ -167,32 +167,27 @@ def test_powershell_finds_the_launcher_from_every_shortcut(tmp_path, section, fi
     assert record.read_text(encoding="utf-8-sig").strip() == f"screen={screen} control={control}"
 
 
-# _read_version_with_setup()
-# Runs the setup script's own Get-FileVersion on a file, in the real PowerShell.
-# Inputs: a working folder, and the version text the file carries (None for no file).
-# Output: what the function returned, as text; empty when it returned nothing.
+# _run_with_setup_functions()
+# Runs PowerShell lines against functions lifted out of the setup script.
+# Inputs: a working folder, the function names to lift, and the lines to run.
+# Output: what the lines printed, stripped.
 #
-# The function is lifted out of the script by PowerShell's parser, so the test runs
-# the shipped code without running setup.
-def _read_version_with_setup(folder: Path, version_text: str | None) -> str:
+# PowerShell's own parser finds the functions, so the test runs the shipped code
+# without running setup.
+def _run_with_setup_functions(folder: Path, names: list[str], lines: str) -> str:
 
-    library = folder / "runtime.dll"
-    script = folder / "read-version.ps1"
-    build = ""
-    if version_text is not None:
-        source = f'[assembly: System.Reflection.AssemblyFileVersion("{version_text}")] public class Stub {{}}'
-        build = f"Add-Type -TypeDefinition '{source}' -OutputAssembly '{library}' -OutputType Library -IgnoreWarnings\n"
-
+    wanted = ", ".join(f"'{name}'" for name in names)
+    script = folder / "run.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
         "Set-StrictMode -Version Latest\n"
         f"$Ast = [Management.Automation.Language.Parser]::ParseFile('{_BOOTSTRAP}', [ref]$null, [ref]$null)\n"
+        f"foreach ($Wanted in @({wanted})) {{\n"
         "$Found = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and "
-        "$args[0].Name -eq 'Get-FileVersion' }, $true)\n"
+        "$args[0].Name -eq $Wanted }, $true)\n"
         "Invoke-Expression $Found.Extent.Text\n"
-        f"{build}"
-        f"$Version = Get-FileVersion '{library}'\n"
-        "if ($Version) { \"$($Version.GetType().Name) $Version\" }\n",
+        "}\n"
+        f"{lines}",
         encoding="utf-8-sig",
     )
 
@@ -203,6 +198,27 @@ def _read_version_with_setup(folder: Path, version_text: str | None) -> str:
     )
     assert completed.returncode == 0, completed.stderr
     return completed.stdout.strip()
+
+
+# _read_version_with_setup()
+# Reads a file's version with the setup script's own Get-FileVersion.
+# Inputs: a working folder, and the version text the file carries (None for no file).
+# Output: what the function returned, as text; empty when it returned nothing.
+def _read_version_with_setup(folder: Path, version_text: str | None) -> str:
+
+    library = folder / "runtime.dll"
+    build = ""
+    if version_text is not None:
+        source = f'[assembly: System.Reflection.AssemblyFileVersion("{version_text}")] public class Stub {{}}'
+        build = f"Add-Type -TypeDefinition '{source}' -OutputAssembly '{library}' -OutputType Library -IgnoreWarnings\n"
+
+    return _run_with_setup_functions(
+        folder,
+        ["Get-FileVersion"],
+        f"{build}"
+        f"$Version = Get-FileVersion '{library}'\n"
+        "if ($Version) { \"$($Version.GetType().Name) $Version\" }\n",
+    )
 
 
 # test_setup_reads_a_version_whose_text_is_not_a_number()
@@ -230,3 +246,29 @@ def test_setup_reads_a_version_whose_text_is_not_a_number(tmp_path, version_text
 def test_setup_never_parses_a_version_from_its_text() -> None:
 
     assert "VersionInfo.FileVersion" not in _BOOTSTRAP.read_text(encoding="utf-8")
+
+
+# test_setup_asks_the_driver_when_nvidia_smi_cannot_say()
+# Verifies setup only believes nvidia-smi's compute capability when it is a number.
+# Inputs: tmp_path, what nvidia-smi prints, and the capability expected back.
+# Output: pytest pass/fail result.
+#
+# Driver 457.85 prints a sentence about compute_cap, and a good card ran on the
+# processor. Both readers are stand-ins, so no NVIDIA card is needed here.
+@pytest.mark.skipif(sys.platform != "win32", reason="the setup script runs in Windows PowerShell")
+@pytest.mark.parametrize("printed, expected", [
+    ("8.9", "8.9"),
+    ('Field "compute_cap" is not a valid field to query.', "7.5"),
+    ("", "7.5"),
+])
+def test_setup_asks_the_driver_when_nvidia_smi_cannot_say(tmp_path, printed, expected) -> None:
+
+    answer = _run_with_setup_functions(
+        tmp_path,
+        ["Get-ComputeCapability"],
+        f"function nvidia-smi.exe {{ '{printed}' }}\n"
+        "function Get-DriverCapability { '7.5' }\n"
+        "Get-ComputeCapability\n",
+    )
+
+    assert answer == expected

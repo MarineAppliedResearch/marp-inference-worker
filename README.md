@@ -85,7 +85,7 @@ py -3.12 -m venv .venv312
 .venv312\Scripts\python -m pytest
 ```
 
-The tests need no graphics card. GitHub runs them on Windows and Linux for every push.
+The tests need no graphics card.
 
 To run the worker from a checkout, name the server it should work for:
 
@@ -105,10 +105,11 @@ the Linux one. Each script's own header lists what it needs.
 ## Releasing a version to installed workers
 
 1. Raise `version` in `pyproject.toml` and merge it.
-2. Push a tag with that version, `v0.1.40` say. GitHub builds the update package and
-   publishes it as a release (`.github/workflows/release.yml`).
-3. Approve it in MARP, in the MARP_API repository:
-   `node scripts/approve-worker-release.js 0.1.40`
+2. On Windows, build the update package and publish it on GitHub:
+   `packaging/build-windows.ps1 -UpdatePackageOnly -Development`, then
+   `gh release create v0.1.40 <the files in the build's update folder>`
+3. Offer it to the workers: open the Workers tab in MARP and press Update every worker.
+   `node scripts/approve-worker-release.js 0.1.40` in the MARP_API repository does the same.
 
 Every Windows worker takes it within a minute or so of its running jobs ending. Linux workers
 are updated by running a newer installer.

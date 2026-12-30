@@ -20,9 +20,15 @@
 # httpx talks to the worker's own loopback API.
 import httpx
 
+# Whether this system can say that nobody is using the computer.
+from marp_inference_worker.installation.schedule import can_tell_idle
+
 # os and Path find where the last version announced is remembered.
 import os
 from pathlib import Path
+
+# subprocess opens a folder on Linux.
+import subprocess
 
 # threading runs the status poll beside the icon's own event loop.
 import threading
@@ -90,12 +96,26 @@ def state_from_status(status: dict) -> str:
     # finish and stop are not pause, but from the tray they look like it: the
     # worker is not going to take work. Showing them as Paused is honest enough
     # for an icon, and the tooltip carries the detail.
-    if status.get("paused"):
+    #
+    # Waiting for a time the owner allows is not one of them. Nobody pressed Pause, and
+    # it ends by itself, so the choice they did make stays marked.
+    if status.get("paused") and not waiting_because(status):
         return "paused"
 
     if str(status.get("screen_mode", "off")) != "off":
         return "foreground"
     return "background"
+
+
+# waiting_because()
+# Why the worker is waiting for a time its owner allows, when that is all it is waiting for.
+# Inputs: the mapping /status returned.
+# Output: the reason, or None when it is working or was paused by hand.
+def waiting_because(status: dict) -> str | None:
+
+    if str(status.get("operator_action") or "running") != "running":
+        return None
+    return (status.get("schedule") or {}).get("waiting")
 
 
 # tooltip_for()
@@ -143,6 +163,10 @@ def tooltip_for(state: str, status: dict) -> str:
     # thing a volunteer looks at it to learn.
     running = len(status.get("active_jobs") or [])
 
+    waiting = waiting_because(status)
+    if waiting:
+        return f"MARP worker - {waiting}."
+
     if state == "paused":
         if running:
             return "MARP worker - paused. Your GPU is free; the job is held."
@@ -161,6 +185,25 @@ def tooltip_for(state: str, status: dict) -> str:
             return f"MARP worker - running {running} {plural}, {', '.join(shares)} through."
         return f"MARP worker - running {running} {plural}."
     return "MARP worker - running. Waiting for work."
+
+
+# open_log_folder()
+# Opens the folder the worker writes its log in.
+# Inputs: none. Output: True when it was opened.
+def open_log_folder() -> bool:
+
+    folder = Path(os.environ.get("MARP_WORKER_STATE_DIR") or "") / "logs"
+    if not folder.is_dir():
+        return False
+    try:
+        # The system's own file window, on whichever system this is.
+        if hasattr(os, "startfile"):
+            os.startfile(folder)
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return True
+    except OSError:
+        return False
 
 
 # version_line()
@@ -348,7 +391,9 @@ class WorkerTray:
 
         if self._icon is None:
             return
-        self._icon.icon = _image(colour_for(self._state))
+        # Grey while it waits, as when paused: either way it is not working.
+        waiting = waiting_because(status or self._status)
+        self._icon.icon = _image(colour_for("paused" if waiting else self._state))
         self._icon.title = tooltip_for(self._state, status or {})
         # The version line is worked out when the menu is built, so it is rebuilt with it.
         if status is not None:
@@ -430,6 +475,57 @@ class WorkerTray:
             return False
 
 
+    # set_schedule()
+    # Changes when the worker may work, leaving the other half of the choice as it is.
+    # Inputs: `only_when_idle` or `hours`, whichever is changing.
+    # Output: True when the worker accepted it.
+    def set_schedule(self, **change) -> bool:
+
+        now = self._status.get("schedule") or {}
+        choice = {"only_when_idle": bool(now.get("only_when_idle")), "hours": now.get("hours"), **change}
+        if not self._post("/status/schedule", choice):
+            return False
+        self._status = {**self._status, "schedule": {**now, **choice}}
+        self._refresh(self._status)
+        return True
+
+
+    # ask_hours()
+    # Asks between which times the worker may run.
+    # Inputs: none; shows two small prompts with the present times filled in.
+    # Output: True when the worker accepted them. Cancelling changes nothing.
+    def ask_hours(self) -> bool:
+
+        from marp_inference_worker.installation.schedule import normalise
+
+        hours = (self._status.get("schedule") or {}).get("hours") or {"from": "20:00", "to": "07:00"}
+        try:
+            import tkinter
+            from tkinter import messagebox, simpledialog
+
+            root = tkinter.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            try:
+                start = simpledialog.askstring("MARP worker", "Start working at (for example 20:00):",
+                                               initialvalue=hours["from"], parent=root)
+                end = start and simpledialog.askstring("MARP worker", "Stop working at (for example 07:00):",
+                                                       initialvalue=hours["to"], parent=root)
+                if not end:
+                    return False
+                try:
+                    wanted = normalise({"hours": {"from": start, "to": end}})["hours"]
+                except ValueError as error:
+                    messagebox.showerror("MARP worker", f"{error}.", parent=root)
+                    return False
+                return self.set_schedule(hours=wanted)
+            finally:
+                root.destroy()
+        except Exception:
+            # No desktop toolkit: nothing to ask with, so leave the worker as it is.
+            return False
+
+
     # Separate from run() so it can be built and checked without a desktop --
     # run() needs a display and a message pump, this needs neither.
     def build_menu(self):
@@ -462,13 +558,45 @@ class WorkerTray:
         def server(icon, menu_item) -> None:
             self.change_server()
 
+        def show_log(icon, menu_item) -> None:
+            open_log_folder()
+
+        # What the owner chose, read each time the menu is drawn.
+        def chosen() -> dict:
+            return self._status.get("schedule") or {}
+
+        def any_time(icon, menu_item) -> None:
+            self.set_schedule(only_when_idle=False, hours=None)
+
+        def when_idle(icon, menu_item) -> None:
+            self.set_schedule(only_when_idle=not chosen().get("only_when_idle"))
+
+        def set_hours(icon, menu_item) -> None:
+            self.ask_hours()
+
+        def hours_text(menu_item) -> str:
+            hours = chosen().get("hours")
+            return f"Only from {hours['from']} to {hours['to']}..." if hours else "Only between set hours..."
+
+        when = pystray.Menu(
+            pystray.MenuItem("Any time", any_time, radio=True,
+                             checked=lambda item: not chosen().get("only_when_idle") and not chosen().get("hours")),
+            # Both of these can be on at once: nights, and only if nobody is up.
+            pystray.MenuItem("Only when nobody is using this computer", when_idle,
+                             checked=lambda item: bool(chosen().get("only_when_idle")),
+                             visible=can_tell_idle()),
+            pystray.MenuItem(hours_text, set_hours, checked=lambda item: bool(chosen().get("hours"))),
+        )
+
         return pystray.Menu(
             item("background"),
             item("foreground"),
             item("paused"),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("When to run", when),
             pystray.MenuItem("Give me my GPU now", release),
             pystray.MenuItem("Change server...", server),
+            pystray.MenuItem("Show the log", show_log),
             pystray.Menu.SEPARATOR,
             # Not a button: it says what is running and whether an update is on its way.
             pystray.MenuItem(lambda item: version_line(self._status), None, enabled=False),

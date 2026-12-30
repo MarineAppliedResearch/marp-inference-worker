@@ -495,7 +495,7 @@ def test_the_menu_builds_and_its_actions_are_wired() -> None:
 
     assert labels[:3] == ["Background", "Foreground", "Paused"]
     assert "Give me my GPU now" in labels
-    assert labels[-1] == "Change server..."
+    assert "Change server..." in labels
 
     # MenuItem.__call__ takes the icon and dispatches to the action itself, so
     # invoking the item is invoking it exactly as pystray does -- and an action

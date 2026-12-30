@@ -16,6 +16,7 @@
 
 # json reads and writes the in-flight record used to report a lost job.
 import json
+import logging
 import os
 import socket
 
@@ -24,6 +25,9 @@ import time
 
 # threading runs the one-off size record of old cache entries off the loop (#320).
 import threading
+
+# datetime is the time here, for the hours an owner chose.
+from datetime import datetime
 
 # contextlib shapes the upload keep-alive as a `with` block (MARP_API#319).
 import contextlib
@@ -65,6 +69,7 @@ from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
 
 # What a crashed training attempt left on this machine to resume from (#91).
 from marp_inference_worker.jobs import local_checkpoint
+from marp_inference_worker.installation import schedule
 from marp_inference_worker.installation.platform_info import current_platform, installed_compute_runtime
 
 # Model caching, which verifies the artifact hash before use.
@@ -74,6 +79,7 @@ from marp_inference_worker.models.model_spec import ArtifactSpec, ModelSpec
 # Hardware discovery, so capabilities are discovered and not configured.
 from marp_inference_worker.system import device as device_module
 from marp_inference_worker.system.resource_monitor import get_gpu_telemetry, get_system_resources, read_gpu_load
+from marp_inference_worker.system.worker_log import LOG
 
 # The reduction registry, reported in capabilities.
 from marp_inference_worker.reduction import keyframes as keyframe_reduction
@@ -136,6 +142,10 @@ _ULTRALYTICS_TASKS = {
 _UPDATE_CHECK_INTERVAL_S = 60.0
 
 
+# How often to check whether the owner's choice allows work, in seconds.
+_SCHEDULE_LOOK_S = 1.0
+
+
 # How long to wait after an update could not be built before trying again. Usually the
 # connection dropped part way, and what arrived is kept.
 _UPDATE_RETRY_S = 60.0 * 60.0
@@ -170,6 +180,21 @@ def _artifact_landed_event(artifact: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": int(artifact.get("size_bytes", 0)),
         "epoch": int(artifact["epoch"]),
     }
+
+
+# _what_it_is()
+# Names a job's work for the log, in the terms a person knows it by.
+# Inputs: the job's spec.
+# Output: one line: the job, the engine, the project, dive and line, and the model.
+def _what_it_is(spec: dict[str, Any]) -> str:
+
+    session = spec.get("session_context") or {}
+    where = " ".join(f"{name} {session[key]}" for key, name in (("project", "project"), ("dive", "dive"), ("line", "line"))
+                     if session.get(key))
+    return ", ".join(part for part in (
+        f"job {(spec.get('params') or {}).get('_job_id')}", str(spec.get("engine")), where,
+        str((spec.get("model") or {}).get("name") or ""),
+    ) if part)
 
 
 # _failure_reason()
@@ -870,13 +895,13 @@ class JobRunner:
 
         if free < _GPU_MEMORY_FLOOR_BYTES and self._effective_slots > 1:
             self._effective_slots -= 1
-            self._state.note_error(
+            self._state.note(
                 f"GPU memory down to {free / 2**30:.1f} GB free; taking {self._effective_slots} at a time"
             )
         elif (busy < _GPU_BUSY_TARGET and free >= _GPU_MEMORY_RESERVE_BYTES
                 and self._effective_slots < self._slot_count):
             self._effective_slots += 1
-            self._state.note_error(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
+            self._state.note(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
 
         # Publish it, so `/status` reports free slots against what the worker
         # will actually take rather than against the ceiling.
@@ -925,6 +950,32 @@ class JobRunner:
                 write_screen(Path(job.workspace), mode, asked)
             except OSError as error:
                 self._state.note(f"could not tell job {job.attempt_id} the screen mode: {error}")
+
+    # _follow_the_schedule()
+    # Keeps to the times the owner lets this worker work. Runs on its own thread.
+    # Inputs: none. Output: none.
+    # Looked at every second rather than by the loop, which can be ten seconds away:
+    # somebody who sits down at their computer wants it now.
+    def _follow_the_schedule(self) -> None:
+
+        while not self._should_exit:
+            self._keep_to_the_schedule()
+            time.sleep(_SCHEDULE_LOOK_S)
+
+    # _keep_to_the_schedule()
+    # Checks the owner's choice once and acts on a change.
+    # Inputs: none. Output: none.
+    def _keep_to_the_schedule(self) -> None:
+
+        try:
+            choice = schedule.read(self._state_dir)
+            reason = schedule.why_not_now(choice, datetime.now(), schedule.idle_seconds())
+            if self._state.set_schedule(choice, reason):
+                self._state.note(reason if reason else "working again: the owner's times allow it")
+                self._apply_pause_to_running_jobs()
+        except Exception as error:
+            # Being unable to tell must not stop the worker, or this check.
+            self._state.note_error(f"could not check when this worker may run: {type(error).__name__}: {error}")
 
     # _next_free_slot()
     # Returns the lowest free slot index.
@@ -1012,6 +1063,10 @@ class JobRunner:
         # MARP itself it always does. An enrolment that raised here used to end
         # this thread with no error shown: the worker sat idle for good, and the
         # crashed training it could have resumed was never taken back.
+        # The owner's times hold from the first moment, joined or not.
+        self._keep_to_the_schedule()
+        threading.Thread(target=self._follow_the_schedule, name="schedule", daemon=True).start()
+
         while not self._enrol_at_start():
             if self._should_exit:
                 return
@@ -1553,6 +1608,7 @@ class JobRunner:
             name=f"live-{job.attempt_id}",
         )
         self._state.set_jobs(self._describe_jobs())
+        LOG.info("attempt %s started: %s", job.attempt_id, _what_it_is(spec))
 
     # _prepare_job_params()
     # Resolves everything the engine needs that only the worker can supply.
@@ -1893,8 +1949,9 @@ class JobRunner:
         # Not paused: make sure nothing is left suspended. Releasing is cheap
         # and idempotent, and doing it unconditionally is what makes a missed
         # resume impossible rather than unlikely.
+        # Copies, because the owner coming back calls this from its own thread.
         if paused_for is None:
-            for job in self._jobs_by_slot.values():
+            for job in list(self._jobs_by_slot.values()):
                 job.release_pause()
             return
 
@@ -1914,7 +1971,7 @@ class JobRunner:
         # my GPU now" already yields; a pause they merely walked away from must
         # not be treated more harshly than the button they pressed on purpose.
         if paused_for >= _PAUSE_RELEASE_S:
-            for job in self._jobs_by_slot.values():
+            for job in list(self._jobs_by_slot.values()):
                 if not job.stop_requested:
                     self._state.note(
                         f"paused for {int(paused_for)}s; releasing {job.attempt_id} "
@@ -1926,7 +1983,7 @@ class JobRunner:
                     job.request_yield()
             return
 
-        for job in self._jobs_by_slot.values():
+        for job in list(self._jobs_by_slot.values()):
             # A job already asked to stop is left to finish doing it. Pausing it
             # now would block the unwind and lose the partial results.
             if not job.stop_requested:
@@ -1947,7 +2004,7 @@ class JobRunner:
 
             message = str(event.get("message") or "").strip()
             if message:
-                self._state.note(message)
+                self._state.note(message, warning=True)
 
     # _finish_job()
     # Reports one finished job's outcome and frees its slot.
@@ -2123,6 +2180,15 @@ class JobRunner:
                 "failure_reason": _failure_reason(outcome, payload),
                 "completed_through_frame": completed_through_frame,
             })
+
+        # The log's line for it. The whole reason is on the attempt in MARP; this is for
+        # whoever is reading this computer's log to see what it was doing, and when.
+        why = _failure_reason(outcome, payload)
+        LOG.log(
+            logging.ERROR if outcome == "failed" else logging.INFO,
+            "attempt %s %s%s%s", job.attempt_id, outcome, f": {why}" if why else "",
+            "" if reported else " (MARP has not taken the result yet)",
+        )
 
         # Bank this job's tracks before its row goes: the running total is
         # finished jobs plus live ones, and a job that vanished without being
@@ -2404,7 +2470,7 @@ class JobRunner:
         return [
             {
                 "attempt_id": job.attempt_id,
-                "job_id": job.spec.get("_job_id"),
+                "job_id": (job.spec.get("params") or {}).get("_job_id"),
                 "slot_index": job.slot_index,
                 "engine": job.spec.get("engine"),
                 "range": job.spec.get("range"),

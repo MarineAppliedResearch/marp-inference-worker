@@ -26,6 +26,9 @@ from typing import Any
 # The version reported to callers, read from the installed package.
 from importlib.metadata import PackageNotFoundError, version as package_version
 
+# What the operator is told is written down too, where the next message cannot replace it.
+from marp_inference_worker.system.worker_log import LOG
+
 
 # worker_version()
 # Returns this worker's version.
@@ -81,6 +84,11 @@ class WorkerState:
         # measured from here rather than from a timer, so a worker that is
         # restarted while paused does not quietly get another five minutes.
         self._suspended_since: float | None = None
+
+        # Why the owner's choice of when to run does not allow work now, or None. Apart from
+        # Pause, because it ends by itself and must not be taken for something they pressed.
+        self._held_because: str | None = None
+        self._schedule: dict[str, Any] = {}
 
         # The jobs currently running, as the runner described them.
         self._jobs: list[dict[str, Any]] = []
@@ -210,11 +218,30 @@ class WorkerState:
     # is_paused()
     # Whether this worker is currently refusing new work.
     # Inputs: none.
-    # Output: True when paused.
+    # Output: True when paused, or when this is not a time the owner lets it work.
     def is_paused(self) -> bool:
 
         with self._lock:
-            return self._paused
+            return self._paused or self._held_because is not None
+
+    # set_schedule()
+    # Records when the owner lets this worker work, and whether that is now.
+    # Inputs: the choice, and why it does not allow work now, or None when it does.
+    # Output: True when whether it may work has changed.
+    # A running job is suspended by it exactly as by Pause: held where it stands, and
+    # handed back to MARP if it is held for too long.
+    def set_schedule(self, schedule: dict[str, Any], held_because: str | None) -> bool:
+
+        with self._lock:
+            changed = (held_because is None) != (self._held_because is None)
+            self._schedule = dict(schedule)
+            self._held_because = held_because
+            if held_because is None:
+                if not self._suspended:
+                    self._suspended_since = None
+            elif self._suspended_since is None:
+                self._suspended_since = time.time()
+            return changed
 
     def set_operator_action(self, action: str) -> None:
         with self._lock:
@@ -225,7 +252,8 @@ class WorkerState:
             # Only the volunteer's own `pause` suspends the job in flight.
             self._suspended = action == "pause"
             if not self._suspended:
-                self._suspended_since = None
+                if self._held_because is None:
+                    self._suspended_since = None
             elif self._suspended_since is None:
                 # Only the first pause starts the clock. Re-selecting pause, as
                 # a repeated menu click does, must not extend the wait.
@@ -302,18 +330,20 @@ class WorkerState:
         with self._lock:
             self._last_error = message
             self._last_error_at = time.time()
+        LOG.error("%s", message)
 
     # note()
     # Records something the operator should see that is not a fault.
-    # Inputs: the message.
+    # Inputs: the message, and True for a job's warning, which the log marks as one.
     # Output: none.
     # Use this for instructions obeyed -- a cancel, a pause -- so they are
     # visible without reading as breakage.
-    def note(self, message: str) -> None:
+    def note(self, message: str, warning: bool = False) -> None:
 
         with self._lock:
             self._last_notice = message
             self._last_notice_at = time.time()
+        (LOG.warning if warning else LOG.info)("%s", message)
 
     # describe()
     # Returns what is actually true about this worker.
@@ -330,7 +360,7 @@ class WorkerState:
             # the job list beside it.
             if self._jobs:
                 status = "working"
-            elif self._paused:
+            elif self._paused or self._held_because is not None:
                 status = "paused"
             else:
                 status = "idle"
@@ -340,8 +370,10 @@ class WorkerState:
                 "local_id": self._local_id,
                 "enrolled": self._worker_id is not None,
                 "status": status,
-                "paused": self._paused,
-                "pause_reason": self._pause_reason,
+                "paused": self._paused or self._held_because is not None,
+                "pause_reason": self._pause_reason or self._held_because,
+                # When the owner lets it work, and why that is not now.
+                "schedule": {**self._schedule, "waiting": self._held_because},
                 "operator_action": self._operator_action,
                 "screen_mode": self._screen_mode,
                 "version": worker_version(),

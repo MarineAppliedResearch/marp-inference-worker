@@ -364,6 +364,22 @@ class CoordinatorClient:
             raise CoordinatorError("enrol returned 204 with no worker record")
         return result
 
+    # post_logs()
+    # Sends lines of this worker's own log.
+    # Inputs: the worker's id, the version saying them, and the lines.
+    # Output: none. Raises CoordinatorError when they were not taken.
+    # Sending a line twice is safe: MARP keys it on the run and the number in it.
+    def post_logs(self, worker_id: str, installed_version: str, lines: list[dict[str, Any]]) -> None:
+
+        self._post(
+            f"/workers/{coordinator_id(worker_id, 'worker_id')}/logs",
+            {"worker_version": installed_version, "lines": lines},
+        )
+
+    # check_in()
+    # Reports the installed version and asks which releases there are.
+    # Inputs: what is installed, on what, and how an update is going.
+    # Output: MARP's answer, with `desired_release` and `latest_release`.
     def check_in(
         self,
         worker_id: str,

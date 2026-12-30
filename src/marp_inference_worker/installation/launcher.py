@@ -12,6 +12,8 @@ import httpx
 
 from marp_inference_worker.installation import server_trust
 from marp_inference_worker.installation.versions import remove_old_versions
+from marp_inference_worker.system import worker_log
+from marp_inference_worker.system.worker_log import LOG
 
 
 # How long a version has to answer after it is started. It loads PyTorch first, which on a
@@ -245,10 +247,13 @@ def _tidy_when_healthy(process, port: int, install_root: Path, state_dir: Path) 
     def tidy() -> None:
         try:
             if _healthy(process, port):
-                remove_old_versions(install_root, state_dir)
-        except Exception:
+                for removed in remove_old_versions(install_root, state_dir):
+                    LOG.info("removed version %s, which is no longer used", removed)
+            else:
+                LOG.error("the worker has not answered in %d seconds", _HEALTHY_WITHIN_S)
+        except Exception as error:
             # Disk space is not worth the launcher, which is what keeps the worker running.
-            pass
+            LOG.error("could not remove old versions: %s: %s", type(error).__name__, error)
 
     threading.Thread(target=tidy, daemon=True, name="marp-tidy").start()
 
@@ -315,6 +320,9 @@ def main() -> int:
     if not args.no_tray:
         _start_tray(port, state_dir)
 
+    # A file of its own: two processes cannot share one that is replaced when it is full.
+    worker_log.start(state_dir, "launcher", keep_for_marp=False)
+
     restart_path = state_dir / "restart-requested"
     adopted = _Adopted(args.adopt) if args.adopt is not None else None
     while True:
@@ -333,18 +341,22 @@ def main() -> int:
             _write_json(active_path, {"release": selected})
         if adopted is not None:
             process, adopted, pending = adopted, None, None
+            LOG.info("watching over version %s, already running", selected)
         else:
+            LOG.info("starting version %s", selected)
             process = _start(selected, install_root, state_dir, config)
 
         if pending:
             if _healthy(process, port):
                 pending_path.unlink(missing_ok=True)
                 _write_json(result_path, {"update_state": "succeeded", "version": selected})
+                LOG.info("version %s answers; it replaces %s", selected, previous)
                 if _hand_over(selected, install_root, state_dir, process.pid, args):
                     if _TRAY is not None:
                         _TRAY.stop()
                     return 0
             else:
+                LOG.error("version %s did not answer; going back to %s", selected, previous)
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=10)
@@ -361,6 +373,7 @@ def main() -> int:
 
         _tidy_when_healthy(process, port, install_root, state_dir)
         exit_code = process.wait()
+        LOG.info("the worker ended with code %s", exit_code)
         # 75 is "start me again": for an update waiting to be switched to, or a
         # server change the worker asked for.
         if exit_code == 75 and (pending_path.is_file() or restart_path.is_file()):

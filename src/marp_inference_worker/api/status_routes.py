@@ -15,12 +15,13 @@
 from fastapi import APIRouter, HTTPException
 
 # Pydantic validates the pause request body.
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Literal
 
 # The shared worker state, written by the runner and read here.
 from marp_inference_worker.jobs.worker_state import WORKER_STATE
-from marp_inference_worker.installation.operator_control import write_action
+from marp_inference_worker.installation import schedule
+from marp_inference_worker.installation.operator_control import state_path, write_action
 
 # The engine registry reports what this worker can run.
 from marp_inference_worker.engines import engine_registry
@@ -53,6 +54,22 @@ class PauseRequest(BaseModel):
 #   resume  go back to taking work
 class ControlRequest(BaseModel):
     action: Literal["pause", "finish", "stop", "resume"]
+
+
+# HoursRequest and ScheduleRequest
+# When the owner lets this worker work. The times are checked by schedule.py.
+class HoursRequest(BaseModel):
+    start: str = Field(alias="from")
+    end: str = Field(alias="to")
+
+
+class ScheduleRequest(BaseModel):
+
+    # Work only while nobody is using the computer.
+    only_when_idle: bool = False
+
+    # Work only between two times of day, which may run over midnight. None for any time.
+    hours: HoursRequest | None = None
 
 
 class ScreenRequest(BaseModel):
@@ -135,6 +152,25 @@ async def set_server(request: ServerRequest) -> dict[str, object]:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except FileNotFoundError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+# set_schedule()
+# Chooses when this worker may work.
+# Inputs: the choice. Output: the worker's status.
+# Kept in the state folder, where the runner looks every second, so it holds at once and
+# after a restart.
+@router.post("/schedule")
+async def set_schedule(request: ScheduleRequest) -> dict[str, object]:
+
+    choice = {
+        "only_when_idle": request.only_when_idle,
+        "hours": {"from": request.hours.start, "to": request.hours.end} if request.hours else None,
+    }
+    try:
+        kept = schedule.write(state_path().parent, choice)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {**WORKER_STATE.describe(), "schedule": kept}
 
 
 @router.post("/screen")

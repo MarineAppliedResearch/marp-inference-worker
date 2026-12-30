@@ -1862,7 +1862,7 @@ class _State:
 
         return False
 
-    def note_error(self, message):
+    def note(self, message):
 
         self.notes.append(message)
 

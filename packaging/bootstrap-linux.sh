@@ -237,10 +237,32 @@ command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || fail \
 # say so clearly.
 CAPABILITY=""
 GPU_NAME=""
+DRIVER_VERSION=""
 if command -v nvidia-smi >/dev/null 2>&1; then
     CAPABILITY=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
+    DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
 fi
+
+# An older nvidia-smi does not know the compute_cap field and prints a sentence in its
+# place. The card is there all the same, and what it can do is proved by running
+# something on it once torch is installed.
+case "$CAPABILITY" in
+    [0-9]*.[0-9]*) ;;
+    *) CAPABILITY=""
+       case "$DRIVER_VERSION" in [0-9]*.[0-9]*) CAPABILITY=unknown ;; esac ;;
+esac
+
+# driver_at_least()
+# Whether the installed driver is a given version or newer.
+# Inputs: the version, as major.minor.
+# Output: success when it is.
+driver_at_least() {
+    printf '%s %s\n' "$DRIVER_VERSION" "$1" | awk '{
+        split($1, have, "."); split($2, want, ".")
+        exit !(have[1] + 0 > want[1] + 0 || (have[1] + 0 == want[1] + 0 && have[2] + 0 >= want[2] + 0))
+    }'
+}
 
 if [ -n "$CAPABILITY" ]; then
     say "    GPU: $GPU_NAME (compute capability $CAPABILITY)"
@@ -278,6 +300,10 @@ else
     CUDA_MAJOR=${CAPABILITY%%.*}
     if [ "$CUDA_MAJOR" -ge 12 ] 2>/dev/null; then
         TORCH_BACKEND=cu128
+    elif ! driver_at_least 525.0; then
+        # Too old for CUDA 12, and new enough for CUDA 11: an older torch on the card
+        # is worth more than asking a volunteer to change their driver.
+        TORCH_BACKEND=cu118
     else
         TORCH_BACKEND=cu126
     fi
@@ -290,19 +316,17 @@ fi
 # enrols, polls, heartbeats and fails every job -- while reporting itself online.
 # Better to refuse here with a version number the volunteer can act on.
 #
-# 525.60.13 is NVIDIA's minimum for the CUDA 12.x runtime on Linux. cu130 would need
-# 580, and is not selected by this installer.
+# 525.60.13 is NVIDIA's minimum for the CUDA 12.x runtime on Linux, and 450.80.02 for
+# CUDA 11.x. cu130 would need 580, and is not selected by this installer.
 case "$TORCH_BACKEND" in
-    cpu)         DRIVER_FLOOR=0 ;;
-    cu126|cu128) DRIVER_FLOOR=525 ;;
-    *)           DRIVER_FLOOR=580 ;;
+    cpu)         DRIVER_FLOOR=0.0 ;;
+    cu118)       DRIVER_FLOOR=450.80 ;;
+    cu126|cu128) DRIVER_FLOOR=525.0 ;;
+    *)           DRIVER_FLOOR=580.0 ;;
 esac
+[ "$TORCH_BACKEND" = cpu ] && DRIVER_VERSION=""
 
-DRIVER_VERSION=""
-[ "$DRIVER_FLOOR" -gt 0 ] && DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
-DRIVER_MAJOR=${DRIVER_VERSION%%.*}
-
-if [ -n "$DRIVER_MAJOR" ] && [ "$DRIVER_MAJOR" -lt "$DRIVER_FLOOR" ] 2>/dev/null; then
+if [ -n "$DRIVER_VERSION" ] && ! driver_at_least "$DRIVER_FLOOR"; then
     fail \
         "This computer's NVIDIA driver is too old for MARP." \
         "  installed: $DRIVER_VERSION" \
@@ -408,6 +432,9 @@ else
 import sys, torch
 if not torch.cuda.is_available():
     sys.exit('torch installed but no CUDA device is visible')
+# Seeing a card is weaker than using it: a torch without this card's kernels sees it and
+# fails on the first job. So something is run on it.
+assert torch.ones(1, device='cuda').item() == 1
 print('    torch', torch.__version__, '/', torch.cuda.get_device_name(0))
 " || fail \
     "MARP installed but could not use the graphics card." \

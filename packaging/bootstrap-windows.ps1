@@ -72,12 +72,61 @@ function Get-FileVersion([string]$Path) {
     New-Object Version $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart
 }
 
+# Assert-Download()
+# Refuses a file that is not exactly what its lock says, wherever it came from.
+# Inputs: the lock entry and the file's path. Output: none; it throws.
+function Assert-Download($Lock, [string]$Path) {
+    if ((Get-Item -LiteralPath $Path).Length -ne [int64]$Lock.size_bytes) { throw "$($Lock.name) download has the wrong size." }
+    if ((Get-Sha256 $Path) -ne $Lock.sha256) { throw "$($Lock.name) download failed SHA-256 verification." }
+}
+
+# Get-FromMarp()
+# Fetches MARP's own copy of a file, for when the site it comes from cannot be reached.
+# Inputs: the lock entry and where to put it. Output: none; it throws when MARP has none.
+#
+# -k because a MARP server may use a certificate it made itself. What makes the file safe to
+# use is the SHA-256 carried in this installer, not who sent it. A broken download carries on.
+function Get-FromMarp($Lock, [string]$Destination) {
+    if (-not $MarpUrl) { throw 'There is no MARP server to ask.' }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
+    $Address = "$MarpUrl/worker-files/$($Lock.sha256)/$([uri]::EscapeDataString(($Lock.url -split '/')[-1]))"
+    foreach ($Attempt in 1..4) {
+        & curl.exe -k -f -L -s -S -C - --connect-timeout 30 -o $Destination $Address
+        if ($LASTEXITCODE -eq 0) {
+            try { Assert-Download $Lock $Destination; return } catch { Remove-Item -LiteralPath $Destination -Force }
+        }
+        Start-Sleep -Seconds (2 * $Attempt)
+    }
+    throw "MARP could not send $($Lock.name) either."
+}
+
 function Get-VerifiedArchive($Lock, [string]$Destination) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
-    Invoke-WebRequest -Uri $Lock.url -OutFile $Destination -UseBasicParsing
-    $File = Get-Item -LiteralPath $Destination
-    if ($File.Length -ne [int64]$Lock.size_bytes) { throw "$($Lock.name) download has the wrong size." }
-    if ((Get-Sha256 $Destination) -ne $Lock.sha256) { throw "$($Lock.name) download failed SHA-256 verification." }
+    try {
+        Invoke-WebRequest -Uri $Lock.url -OutFile $Destination -UseBasicParsing
+        Assert-Download $Lock $Destination
+    } catch {
+        Write-Host "$($Lock.name) could not be fetched from its own site ($($_.Exception.Message)); asking MARP for it."
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+        Get-FromMarp $Lock $Destination
+    }
+}
+
+# Get-PackagesFromMarp()
+# Fetches the Python packages one or more parts of this install need, into one folder.
+# Inputs: the names downloads.json files them under. Output: the folder.
+function Get-PackagesFromMarp([string[]]$NeededBy) {
+    $Folder = Join-Path $DownloadRoot 'packages'
+    $Wanted = @((Read-Payload 'downloads.json').files | Where-Object { $_.kind -eq 'package' -and @($_.for | Where-Object { $NeededBy -contains $_ }).Count })
+    $Done = 0
+    foreach ($File in $Wanted) {
+        $Done++
+        $Path = Join-Path $Folder $File.name
+        if ((Test-Path -LiteralPath $Path) -and (Get-Sha256 $Path) -eq $File.sha256) { continue }
+        Write-Host "  $Done of $($Wanted.Count): $($File.name) ($([math]::Ceiling($File.size_bytes / 1MB)) MB)"
+        Get-FromMarp $File $Path
+    }
+    $Folder
 }
 
 function Stop-InstalledProcesses {
@@ -257,6 +306,13 @@ if ($ComputeRuntime -eq 'cpu') {
     Write-Host 'MARP will run on the processor. This is much slower than a GPU but still useful.'
 }
 
+# The MARP server, which has a copy of everything below for when its own site cannot be
+# reached. An update is not told the address: the worker being updated has it.
+$MarpUrl = $CoordinatorUrl
+$ConfigPath = Join-Path $InstallRoot 'config.json'
+if (-not $MarpUrl -and (Test-Path -LiteralPath $ConfigPath)) { $MarpUrl = (Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json).coordinator_url }
+$MarpUrl = "$MarpUrl".TrimEnd('/')
+
 $ReleaseKey = "$($BootstrapManifest.version)-$ComputeRuntime"
 $VersionRoot = Join-Path $InstallRoot "versions\$ReleaseKey"
 
@@ -339,6 +395,17 @@ Write-Stage 4 'Installing Python...'
 $PreviousErrorPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 & $Uv python install 3.12 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host 'Python could not be fetched from its own site; asking MARP for it.'
+    $PythonFile = @((Read-Payload 'downloads.json').files | Where-Object { $_.kind -eq 'python' -and $_.for -contains 'windows' })[0]
+    # Laid out as the site is, because uv looks for it at the same place beneath the mirror.
+    $Mirror = Join-Path $DownloadRoot 'python-mirror'
+    $ErrorActionPreference = $PreviousErrorPreference
+    Get-FromMarp $PythonFile (Join-Path $Mirror "$(($PythonFile.url -split '/')[-2])\$($PythonFile.name)")
+    $ErrorActionPreference = 'Continue'
+    & $Uv python install 3.12 --mirror ([uri]$Mirror).AbsoluteUri 2>$null | Out-Null
+    Remove-Item -LiteralPath $Mirror -Recurse -Force
+}
 $ErrorActionPreference = $PreviousErrorPreference
 # Pick the newest managed 3.12, sorting by patch NUMBER rather than by name.
 #
@@ -392,13 +459,26 @@ if ($ActiveManifest -and (Test-Path -LiteralPath $ActiveManifest)) {
     }
 }
 & $Uv pip sync --python $Python (Join-Path $PayloadRoot $RequirementsLock) --torch-backend $Variant.torch_backend
-if ($LASTEXITCODE -ne 0) { throw "Installing the $ComputeRuntime runtime failed." }
+if ($LASTEXITCODE -ne 0) {
+    Write-Host 'The packages could not all be fetched from their own sites; asking MARP for them.'
+    $Packages = Get-PackagesFromMarp @('windows', "windows-$ComputeRuntime")
+    & $Uv pip sync --python $Python (Join-Path $PayloadRoot $RequirementsLock) --no-index --find-links $Packages
+    if ($LASTEXITCODE -ne 0) { throw "Installing the $ComputeRuntime runtime failed." }
+}
 
 $SourceRoot = Join-Path $VersionRoot 'source'
 Write-Stage 6 'Installing the MARP worker and video display...'
 Expand-Archive -LiteralPath (Join-Path $PayloadRoot 'worker-source.zip') -DestinationPath $SourceRoot -Force
 & $Uv pip install --python $Python --no-deps --editable $SourceRoot
-if ($LASTEXITCODE -ne 0) { throw 'MARP worker installation failed.' }
+if ($LASTEXITCODE -ne 0) {
+    # Building it needs setuptools, which is a download too.
+    $Packages = Get-PackagesFromMarp @('windows')
+    & $Uv pip install --python $Python --no-deps --no-index --find-links $Packages --editable $SourceRoot
+    if ($LASTEXITCODE -ne 0) { throw 'MARP worker installation failed.' }
+}
+# Installed now, and gigabytes that nothing reads again.
+$PackageFolder = Join-Path $DownloadRoot 'packages'
+if (Test-Path -LiteralPath $PackageFolder) { Remove-Item -LiteralPath $PackageFolder -Recurse -Force }
 
 Copy-Item -LiteralPath (Join-Path $PayloadRoot 'player') -Destination $VersionRoot -Recurse -Force
 $ChromeLock = Read-Payload 'chromium-windows-x64.lock.json'

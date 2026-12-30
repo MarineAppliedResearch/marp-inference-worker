@@ -70,8 +70,9 @@ control page answers only on the computer it runs on.
 | Graphics card | An NVIDIA card from about the GTX 900 series on. Without one it runs on the processor, which is much slower |
 | Driver | `packaging/runtime-variants.json` lists the oldest driver each runtime accepts |
 
-Setup looks at the computer and downloads the runtime that suits it. Nothing has to be
-installed first.
+The installer is on the Workers tab in MARP. Setup looks at the computer and downloads the
+runtime that suits it. Nothing has to be installed first. The downloads come from their usual
+public sites, or from MARP when one of those cannot be reached.
 
 ## Developing
 
@@ -105,11 +106,17 @@ the Linux one. Each script's own header lists what it needs.
 ## Releasing a version to installed workers
 
 1. Raise `version` in `pyproject.toml` and merge it.
-2. On Windows, build the update package and publish it on GitHub:
-   `packaging/build-windows.ps1 -UpdatePackageOnly -Development`, then
-   `gh release create v0.1.40 <the files in the build's update folder>`
-3. Offer it to the workers: open the Workers tab in MARP and press Update every worker.
-   `node scripts/approve-worker-release.js 0.1.40` in the MARP_API repository does the same.
+2. Build it with `packaging/build-windows.ps1`. The build's `release` folder is what MARP needs:
+   the update package, the installer, and a `release.json` that describes them.
+   `packaging/build-linux.sh` makes the installer and `release.json` for Linux.
+3. Give it to MARP: on the Workers tab press Add a version and choose every file in that folder.
+   `node scripts/add-worker-version.js <folder>` in the MARP_API repository does the same. MARP
+   then fetches its own copy of whatever the installer downloads and it does not have.
+4. Offer it to the workers: press Update every worker on the same tab, or run
+   `node scripts/approve-worker-release.js`.
+
+After changing a lock file, run `python packaging/list-downloads.py` and commit `downloads.json`.
+A test fails when the two disagree.
 
 Every Windows worker takes it within a minute or so of its running jobs ending. Linux workers
 are updated by running a newer installer.

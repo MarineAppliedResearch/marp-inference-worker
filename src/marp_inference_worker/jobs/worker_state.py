@@ -122,6 +122,9 @@ class WorkerState:
         self._last_notice: str | None = None
         self._last_notice_at: float | None = None
 
+        # An update on its way: what it is doing, and to which version. None when there is none.
+        self._update: dict[str, str] | None = None
+
         # When this process started, for an uptime a human can sanity-check.
         self._started_at = time.time()
 
@@ -278,6 +281,16 @@ class WorkerState:
         with self._lock:
             return self._screen_mode
 
+    # set_update()
+    # Records where an update has got to.
+    # Inputs: "preparing", "waiting" for jobs to finish or "switching", and the version;
+    #   None when there is no update any more.
+    # Output: none.
+    def set_update(self, state: str | None, version: str | None) -> None:
+
+        with self._lock:
+            self._update = {"state": state, "version": str(version)} if state else None
+
     # note_error()
     # Records something that went wrong, for the operator to see.
     # Inputs: the message.
@@ -332,6 +345,7 @@ class WorkerState:
                 "operator_action": self._operator_action,
                 "screen_mode": self._screen_mode,
                 "version": worker_version(),
+                "update": self._update,
                 "uptime_s": round(time.time() - self._started_at, 1),
                 # `total` is the ceiling this machine will ever grow to;
                 # `permitted` is what it has decided it can actually run at

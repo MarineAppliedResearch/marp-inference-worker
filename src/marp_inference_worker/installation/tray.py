@@ -20,6 +20,10 @@
 # httpx talks to the worker's own loopback API.
 import httpx
 
+# os and Path find where the last version announced is remembered.
+import os
+from pathlib import Path
+
 # threading runs the status poll beside the icon's own event loop.
 import threading
 
@@ -159,6 +163,22 @@ def tooltip_for(state: str, status: dict) -> str:
     return "MARP worker - running. Waiting for work."
 
 
+# version_line()
+# The menu's line about which version this is and whether another is coming.
+# Inputs: the mapping /status returned.
+# Output: the text.
+def version_line(status: dict) -> str:
+
+    version = status.get("version") or "unknown"
+    update = status.get("update") or {}
+    said = {
+        "preparing": f"getting {update.get('version')} ready",
+        "waiting": f"{update.get('version')} starts after this job",
+        "switching": f"changing to {update.get('version')}",
+    }.get(update.get("state"))
+    return f"Version {version} - {said}" if said else f"Version {version}"
+
+
 # The MARP mark, which already travels with the package for the watch window.
 # The tray shows the same logo as everything else rather than a shape of its
 # own: a volunteer should recognise whose software is on their machine.
@@ -240,6 +260,11 @@ class WorkerTray:
 
         # Last state read from the worker, so the menu can mark the current one.
         self._state = "background"
+
+        # The last answer from the worker, for the menu's version line, and the version it
+        # was running, so an update can be announced once.
+        self._status: dict = {}
+        self._version: str | None = None
 
         # Set to stop the poll thread.
         self._stopping = threading.Event()
@@ -325,6 +350,9 @@ class WorkerTray:
             return
         self._icon.icon = _image(colour_for(self._state))
         self._icon.title = tooltip_for(self._state, status or {})
+        # The version line is worked out when the menu is built, so it is rebuilt with it.
+        if status is not None:
+            self._icon.update_menu()
 
 
     # _poll()
@@ -340,7 +368,29 @@ class WorkerTray:
             if status is None:
                 continue
             self._state = state_from_status(status)
+            self._status = status
             self._refresh(status)
+            self._announce_update(str(status.get("version") or ""))
+
+
+    # _announce_update()
+    # Says once that the worker has been updated.
+    # Inputs: the version now running. Output: none.
+    # The last version seen is kept in a file, because the update replaces this process too.
+    def _announce_update(self, version: str) -> None:
+
+        if not version or version == self._version:
+            return
+        self._version = version
+        try:
+            seen = Path(os.environ["MARP_WORKER_STATE_DIR"]) / "tray-version.txt"
+            before = seen.read_text(encoding="utf-8").strip() if seen.is_file() else ""
+            seen.write_text(version, encoding="utf-8")
+            if before and before != version and self._icon is not None:
+                self._icon.notify(f"Updated to version {version}.", "MARP worker")
+        except Exception:
+            # A message nobody sees is not worth the icon.
+            pass
 
 
     # build_menu()
@@ -419,6 +469,9 @@ class WorkerTray:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Give me my GPU now", release),
             pystray.MenuItem("Change server...", server),
+            pystray.Menu.SEPARATOR,
+            # Not a button: it says what is running and whether an update is on its way.
+            pystray.MenuItem(lambda item: version_line(self._status), None, enabled=False),
         )
 
 

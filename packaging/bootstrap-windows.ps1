@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$InstallRoot,
     [string]$CoordinatorUrl,
     [string]$ActivationCodeFile,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$PrepareOnly
 )
 
 # bootstrap-windows.ps1
@@ -20,19 +21,25 @@ param(
 # Everything it downloads is pinned and hash-verified. Nothing asks the
 # volunteer a question, and nothing requires Python, a browser, a CUDA toolkit
 # or Visual Studio to be installed beforehand.
+#
+# -PrepareOnly is how an installed worker updates itself: it builds the new version
+# beside the one that is running and stops there. The running worker, its settings and
+# which version starts next are left alone; the launcher makes the switch.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $ProgressPreference = 'SilentlyContinue'
 $SetupLog = Join-Path $InstallRoot 'setup.log'
-New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+if ($PrepareOnly) { $SetupLog = Join-Path $InstallRoot 'state\logs\update.log' }
+New-Item -ItemType Directory -Force -Path $InstallRoot, (Split-Path -Parent $SetupLog) | Out-Null
 Start-Transcript -LiteralPath $SetupLog -Force | Out-Null
 trap {
     Write-Error ($_ | Out-String)
     try { Stop-Transcript | Out-Null } catch {}
     exit 1
 }
-$Host.UI.RawUI.WindowTitle = 'MARP Inference Worker Setup'
+# An update has no window to put a title on.
+if (-not $PrepareOnly) { $Host.UI.RawUI.WindowTitle = 'MARP Inference Worker Setup' }
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host '              MARP Inference Worker Setup' -ForegroundColor Cyan
 Write-Host ' Marine Applied Research GPU volunteer worker installation' -ForegroundColor Cyan
@@ -231,7 +238,7 @@ if ($CheckOnly) {
     exit 0
 }
 
-if (-not $CoordinatorUrl) { throw 'A coordinator address is required to install.' }
+if (-not $CoordinatorUrl -and -not $PrepareOnly) { throw 'A coordinator address is required to install.' }
 # No activation code file is the normal case now: the worker joins the server openly (2026-12-24).
 
 $BootstrapManifest = Read-Payload 'bootstrap-manifest.json'
@@ -253,7 +260,16 @@ if ($ComputeRuntime -eq 'cpu') {
 $ReleaseKey = "$($BootstrapManifest.version)-$ComputeRuntime"
 $VersionRoot = Join-Path $InstallRoot "versions\$ReleaseKey"
 
-Stop-InstalledProcesses
+# The version in use now, when there is one.
+$ActiveRelease = $null
+$ActivePath = Join-Path $InstallRoot 'active.json'
+if (Test-Path -LiteralPath $ActivePath) { $ActiveRelease = (Get-Content -LiteralPath $ActivePath -Raw | ConvertFrom-Json).release }
+
+if ($PrepareOnly) {
+    if ($ActiveRelease -eq $ReleaseKey) { throw "Version $ReleaseKey is the one running, so there is nothing to update." }
+} else {
+    Stop-InstalledProcesses
+}
 if (Test-Path -LiteralPath $VersionRoot) { Remove-Item -LiteralPath $VersionRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $VersionRoot, $StateRoot, $DownloadRoot | Out-Null
 
@@ -278,6 +294,8 @@ if ($InstalledVersion -and $InstalledVersion -ge $RequiredVersion) {
     Write-Host "Visual C++ runtime $InstalledVersion is already present."
 } else {
     $Found = if ($InstalledVersion) { "$InstalledVersion" } else { 'none' }
+    # An update runs with nobody watching, and must not put an approval prompt in front of them.
+    if ($PrepareOnly) { throw "This version needs Visual C++ runtime $RequiredVersion and this computer has $Found. Run the MARP installer once to update it." }
     Write-Host "Visual C++ runtime found: $Found; installing $RequiredVersion (this asks for administrator approval)."
     $Redistributable = Join-Path $DownloadRoot 'vc_redist.x64.exe'
     Get-VerifiedArchive $RedistributableLock $Redistributable
@@ -363,6 +381,16 @@ if ($LASTEXITCODE -ne 0) { throw 'ByteTrack dependency installation failed.' }
 # the PyTorch index becomes the only source and every ordinary dependency
 # vanishes. A real install died on "altgraph was not found in the package
 # registry" for exactly that reason.
+# PyTorch is most of what is on disk. Versions with the same one share its files with
+# the download cache, so it is kept there -- until this version needs a different one,
+# when the old copy would only sit there for good.
+$ActiveManifest = if ($ActiveRelease) { Join-Path $InstallRoot "versions\$ActiveRelease\manifest.json" }
+if ($ActiveManifest -and (Test-Path -LiteralPath $ActiveManifest)) {
+    $Installed = Get-Content -LiteralPath $ActiveManifest -Raw | ConvertFrom-Json
+    if ($Installed.torch_version -ne $TorchVersion -or $Installed.compute_runtime -ne $ComputeRuntime) {
+        & $Uv cache clean torch torchvision
+    }
+}
 & $Uv pip sync --python $Python (Join-Path $PayloadRoot $RequirementsLock) --torch-backend $Variant.torch_backend
 if ($LASTEXITCODE -ne 0) { throw "Installing the $ComputeRuntime runtime failed." }
 
@@ -375,13 +403,32 @@ if ($LASTEXITCODE -ne 0) { throw 'MARP worker installation failed.' }
 Copy-Item -LiteralPath (Join-Path $PayloadRoot 'player') -Destination $VersionRoot -Recurse -Force
 $ChromeLock = Read-Payload 'chromium-windows-x64.lock.json'
 $ChromeArchive = Join-Path $DownloadRoot 'chromium.zip'
-Get-VerifiedArchive $ChromeLock $ChromeArchive
-$ChromeExtract = Join-Path $DownloadRoot 'chromium'
-if (Test-Path -LiteralPath $ChromeExtract) { Remove-Item -LiteralPath $ChromeExtract -Recurse -Force }
-Expand-Archive -LiteralPath $ChromeArchive -DestinationPath $ChromeExtract -Force
 $ChromeDestination = New-Item -ItemType Directory -Force -Path (Join-Path $VersionRoot 'chromium')
-Copy-Item -Path (Join-Path $ChromeExtract 'chrome-win\*') -Destination $ChromeDestination -Recurse -Force
-Remove-Item -LiteralPath $ChromeExtract -Recurse -Force
+# Which download each version's browser came from, so the next version can tell it is the
+# same one and share the files rather than fetch 350 MB again.
+$ChromeSource = Get-ChildItem -LiteralPath (Join-Path $InstallRoot 'versions') -Directory |
+    Where-Object { $_.FullName -ne $VersionRoot } |
+    ForEach-Object { Join-Path $_.FullName 'chromium' } |
+    Where-Object {
+        $Mark = Join-Path $_ 'marp-source.txt'
+        (Test-Path -LiteralPath $Mark) -and (Get-Content -LiteralPath $Mark -Raw).Trim() -eq $ChromeLock.sha256
+    } | Select-Object -First 1
+if ($ChromeSource) {
+    Write-Host 'The video display is unchanged, so its files are shared with the version before.'
+    foreach ($File in Get-ChildItem -LiteralPath $ChromeSource -Recurse -File -Force) {
+        $Shared = Join-Path $ChromeDestination $File.FullName.Substring($ChromeSource.Length + 1)
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Shared) | Out-Null
+        New-Item -ItemType HardLink -Path $Shared -Target $File.FullName | Out-Null
+    }
+} else {
+    Get-VerifiedArchive $ChromeLock $ChromeArchive
+    $ChromeExtract = Join-Path $DownloadRoot 'chromium'
+    if (Test-Path -LiteralPath $ChromeExtract) { Remove-Item -LiteralPath $ChromeExtract -Recurse -Force }
+    Expand-Archive -LiteralPath $ChromeArchive -DestinationPath $ChromeExtract -Force
+    Copy-Item -Path (Join-Path $ChromeExtract 'chrome-win\*') -Destination $ChromeDestination -Recurse -Force
+    Remove-Item -LiteralPath $ChromeExtract -Recurse -Force
+    Set-Content -LiteralPath (Join-Path $ChromeDestination 'marp-source.txt') -Value $ChromeLock.sha256 -Encoding ascii
+}
 
 # Chromium's subprocesses use Windows AppContainers. Grant those built-in
 # identities read and execute on the packaged browser only.
@@ -406,6 +453,18 @@ foreach ($Sid in @('*S-1-15-2-1', '*S-1-15-2-2')) {
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $VersionRoot 'manifest.json') -Encoding utf8
 
 Copy-Item -LiteralPath (Join-Path $PayloadRoot 'launcher-windows.ps1') -Destination (Join-Path $InstallRoot 'launcher.ps1') -Force
+
+# An update ends here: the version is ready, and the running worker switches to it when
+# its jobs are done. Written last, so its presence means everything above succeeded.
+if ($PrepareOnly) {
+    Remove-Item -LiteralPath $UvArchive, $ChromeArchive -Force -ErrorAction SilentlyContinue
+    @{ release = $ReleaseKey } | ConvertTo-Json |
+        Set-Content -LiteralPath (Join-Path $StateRoot 'prepared-update.json') -Encoding utf8
+    Write-Host "Version $ReleaseKey is ready."
+    Stop-Transcript | Out-Null
+    exit 0
+}
+
 @{ coordinator_url = $CoordinatorUrl.TrimEnd('/'); screen = 'window'; api_port = 8010 } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallRoot 'config.json') -Encoding utf8
 @{ release = $ReleaseKey } | ConvertTo-Json |

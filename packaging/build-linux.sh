@@ -89,6 +89,8 @@ mkdir -p "$PAYLOAD/worker"
 
 cp "$HERE/bootstrap-linux.sh" "$PAYLOAD/"
 cp "$HERE"/chromium-linux-x64.lock.json "$HERE"/uv-linux-x64.lock.json "$PAYLOAD/"
+# What to ask MARP for when a site is not answering.
+cp "$HERE/downloads.json" "$PAYLOAD/"
 # Every requirements lock, because the variant is chosen on the volunteer's machine
 # from their card rather than here.
 cp "$HERE"/requirements-linux-*.lock.txt "$PAYLOAD/" 2>/dev/null || true
@@ -163,6 +165,12 @@ HEADER
 
 cat "$STAGE/payload.tar.gz" >> "$ARTIFACT"
 chmod +x "$ARTIFACT"
+
+# What MARP is given (MARP#40): the installer, and a release.json that names it and everything
+# it downloads. There is no update package, because a Linux worker does not update itself.
+python3 "$HERE/release-manifest.py" --platform linux --commit "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)" \
+    --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO/pyproject.toml")" \
+    --installer "$ARTIFACT" --out "$OUT_DIR/release.json"
 
 SIZE_MB=$(du -m "$ARTIFACT" | cut -f1)
 printf '\n'

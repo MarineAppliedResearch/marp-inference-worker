@@ -147,6 +147,55 @@ need() {
 }
 
 
+# from_marp()
+# Fetches MARP's own copy of a file, for when the site it comes from cannot be reached.
+# Inputs: the file's SHA-256, its name, and the destination path.
+# Output: succeeds with the file in place and verified, or fails.
+#
+# -k because a MARP server may use a certificate it made itself. What makes the file safe to
+# use is the SHA-256 carried in this installer, not who sent it.
+from_marp() {
+    [ -n "$COORDINATOR_URL" ] || return 1
+    mkdir -p "$(dirname "$3")"
+    if [ -f "$3" ] && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$1" ]; then return 0; fi
+    try=1
+    while [ "$try" -le 4 ]; do
+        # The name is only for whoever reads the address, and `+` means a space in one.
+        if curl -k -fsSL -C - --connect-timeout 30 -o "$3" \
+            "${COORDINATOR_URL%/}/worker-files/$1/$(printf '%s' "$2" | sed 's/+/%2B/g')" 2>> "$LOG"; then
+            [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$1" ] && return 0
+            rm -f "$3"
+        fi
+        sleep $((try * 2))
+        try=$((try + 1))
+    done
+    return 1
+}
+
+
+# listed()
+# Reads downloads.json, which holds one file to a line.
+# Inputs: the kind of file, and who needs it, such as linux-cu126.
+# Output: "sha256 name url" for each, one to a line.
+listed() {
+    grep "\"kind\": \"$1\"" "$LOCKS/downloads.json" | grep "\"$2\"" \
+        | sed 's/.*"name": "\([^"]*\)".*"url": "\([^"]*\)".*"sha256": "\([^"]*\)".*/\3 \1 \2/'
+}
+
+
+# packages_from_marp()
+# Fetches every Python package this install needs into $DOWNLOADS/packages.
+# Inputs: none. Output: succeeds when all of them are there.
+packages_from_marp() {
+    { listed package linux; listed package "linux-$TORCH_BACKEND"; } | sort -u > "$DOWNLOADS/packages.txt"
+    [ -s "$DOWNLOADS/packages.txt" ] || return 1
+    while read -r sum name _; do
+        say "    $name"
+        from_marp "$sum" "$name" "$DOWNLOADS/packages/$name" || return 1
+    done < "$DOWNLOADS/packages.txt"
+}
+
+
 # fetch()
 # Download a locked artifact and refuse anything that does not match its hash.
 # Inputs: the lock file name, and the destination path.
@@ -192,7 +241,14 @@ fetch() {
         attempt=$((attempt + 1))
     done
 
-    fail "Could not download $name after 3 attempts." \
+    say "    $name could not be fetched from its own site; asking MARP for it"
+    rm -f "$dest"
+    if from_marp "$want" "${url##*/}" "$dest"; then
+        say "    $name verified"
+        return 0
+    fi
+
+    fail "Could not download $name after 3 attempts, and MARP could not send it." \
          "Check this computer's internet connection and run the installer again."
 }
 
@@ -378,7 +434,18 @@ stage "Installing the managed Python 3.12 runtime..."
 # ultralytics wheels lag new Python releases. A volunteer's system Python is not
 # used at all, so a distribution shipping 3.13 or 3.14 does not matter.
 UV_PYTHON_INSTALL_DIR="$INSTALL_ROOT/python"; export UV_PYTHON_INSTALL_DIR
-"$UV" python install 3.12 >> "$LOG" 2>&1 || fail "Could not install the Python runtime."
+if ! "$UV" python install 3.12 >> "$LOG" 2>&1; then
+    say "    Python could not be fetched from its own site; asking MARP for it"
+    # Laid out as the site is, because uv looks for it at the same place beneath the mirror.
+    MIRROR="$DOWNLOADS/python-mirror"
+    listed python linux > "$DOWNLOADS/python.txt"
+    read -r sum name url < "$DOWNLOADS/python.txt" || fail "This installer package is incomplete."
+    dated=${url%/*}
+    from_marp "$sum" "$name" "$MIRROR/${dated##*/}/$name" \
+        && "$UV" python install 3.12 --mirror "file://$MIRROR" >> "$LOG" 2>&1 \
+        || fail "Could not install the Python runtime."
+    rm -rf "$MIRROR"
+fi
 
 # ---------------------------------------------------------------------------
 stage "Creating an isolated MARP environment..."
@@ -410,14 +477,21 @@ CONSTRAINT=""
     && CONSTRAINT="--constraint $LOCKS/requirements-linux-$TORCH_BACKEND.lock.txt"
 [ -d "$SOURCE_DIR" ] || fail "This installer package is missing the worker source."
 
-"$UV" pip install --python "$VENV/bin/python" \
+if ! "$UV" pip install --python "$VENV/bin/python" \
     --extra-index-url "$TORCH_INDEX" \
     --index-strategy unsafe-best-match \
     $CONSTRAINT \
-    "$SOURCE_DIR" >> "$LOG" 2>&1 || fail \
-    "Could not install the MARP worker." \
-    "This is usually a network problem partway through a large download." \
-    "Running the installer again will resume rather than start over."
+    "$SOURCE_DIR" >> "$LOG" 2>&1; then
+    say "    the packages could not all be fetched from their own sites; asking MARP for them"
+    { packages_from_marp && "$UV" pip install --python "$VENV/bin/python" \
+        --no-index --find-links "$DOWNLOADS/packages" $CONSTRAINT \
+        "$SOURCE_DIR" >> "$LOG" 2>&1; } || fail \
+        "Could not install the MARP worker." \
+        "This is usually a network problem partway through a large download." \
+        "Running the installer again will resume rather than start over."
+fi
+# Installed now, and gigabytes that nothing reads again.
+rm -rf "$DOWNLOADS/packages"
 
 # Prove the GPU actually works before telling anybody it does. An install that
 # reports success and then cannot see the card is the worst outcome, because the

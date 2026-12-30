@@ -324,6 +324,8 @@ try {
     # the redistributable lock is how it decides whether elevation is required.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-variants.json') -Destination $Payload
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'vcredist-windows-x64.lock.json') -Destination $Payload
+    # What to ask MARP for when a site is not answering.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'downloads.json') -Destination $Payload
     [ordered]@{
         version = $Version
         platform = 'windows'
@@ -367,26 +369,21 @@ try {
     Copy-Item -LiteralPath (Join-Path $PlayerSource 'release\host') -Destination $Payload -Recurse
     Rename-Item -LiteralPath (Join-Path $Payload 'host') -NewName 'player'
 
-    # The package an installed worker updates itself from: this payload, zipped, and a
-    # release.json saying what it is. MARP reads release.json to offer it to its workers.
-    $UpdateDir = New-Item -ItemType Directory -Force -Path (Join-Path $OutputRoot 'update')
-    $Package = Join-Path $UpdateDir "marp-worker-$Version-windows-x86_64.zip"
+    # What MARP is given (MARP#40): this payload zipped, which is what an installed worker
+    # updates itself from, the installer, and a release.json that names both and everything the
+    # installer downloads. The whole folder goes to the Workers page's "Add a version".
+    $ReleaseDir = New-Item -ItemType Directory -Force -Path (Join-Path $OutputRoot 'release')
+    $Package = Join-Path $ReleaseDir "marp-worker-$Version-windows-x86_64.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($Payload, $Package)
-    $Packed = Get-Item -LiteralPath $Package
-    [ordered]@{
-        version = $Version
-        platform = 'windows'
-        architecture = 'x86_64'
-        # As a running worker names its runtime to MARP (platform_info.py), which is how
-        # MARP matches a release to a worker. Not the names the locks go by.
-        compute_runtimes = @('cuda12.6', 'cuda12.8', 'cuda11.8', 'cpu')
-        file = $Packed.Name
-        size_bytes = $Packed.Length
-        sha256 = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash.ToLowerInvariant()
-        worker_commit = $WorkerCommit
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $UpdateDir 'release.json') -Encoding ascii
-    Write-Host "Built $Package ($($Packed.Length) bytes)"
-    if ($UpdatePackageOnly) { return }
+    Write-Host "Built $Package ($((Get-Item -LiteralPath $Package).Length) bytes)"
+    $DescribeArguments = @()
+    if ([IO.Path]::GetFileName($BuildPython) -in @('py', 'py.exe')) { $DescribeArguments += '-3.12' }
+    $DescribeArguments += @((Join-Path $PSScriptRoot 'release-manifest.py'), '--version', $Version, '--platform', 'windows',
+        '--commit', $WorkerCommit, '--package', $Package, '--out', (Join-Path $ReleaseDir 'release.json'))
+    if ($UpdatePackageOnly) {
+        Invoke-Native 'Describing the version for MARP' { & $BuildPython $DescribeArguments }
+        return
+    }
 
     if (-not $IsccPath) {
         # Any installed major version, not just 6.
@@ -464,6 +461,11 @@ try {
         runtime_delivery = 'selected from the machine and downloaded during setup'
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallerDir 'build-manifest.json') -Encoding utf8
     Write-Host "Built $($File.FullName) ($($File.Length) bytes)"
+
+    $Given = Join-Path $ReleaseDir $File.Name
+    Copy-Item -LiteralPath $File.FullName -Destination $Given
+    $DescribeArguments += @('--installer', $Given)
+    Invoke-Native 'Describing the version for MARP' { & $BuildPython $DescribeArguments }
 } finally {
     Pop-Location
 }

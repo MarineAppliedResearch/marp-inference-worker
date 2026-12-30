@@ -208,8 +208,10 @@ def test_a_training_job_shows_its_progress_scores_and_newest_picture(tmp_path) -
     # The pictures it is learning from first, then the model's own answers once there are some.
     (run / "train_batch0.jpg").write_bytes(b"learning")
     assert watch.sample().name == "train_batch0.jpg"
+    assert watch.packet(1)["sample_shows"] == "learning"
     (run / "val_batch0_pred.jpg").write_bytes(b"found")
     assert watch.sample().name == "val_batch0_pred.jpg"
+    assert watch.packet(1)["sample_shows"] == "found"
 
     packet = json.loads(json.dumps(watch.packet(2)))
     assert packet["job_id"] == "1083" and packet["model_name"] == "starfish"
@@ -226,5 +228,5 @@ def test_the_training_page_has_every_element_it_reaches_for() -> None:
     wanted = set(re.findall(r"\bat\('([^']+)'\)", page))
 
     assert wanted and wanted <= set(re.findall(r'id="([^"]+)"', page))
-    for field in ("progress", "batch", "history", "sample", "elapsed_s", "job_id", "model_name"):
+    for field in ("progress", "batch", "history", "sample", "sample_shows", "elapsed_s", "job_id", "model_name"):
         assert field in page

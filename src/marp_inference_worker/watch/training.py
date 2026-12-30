@@ -4,8 +4,7 @@
 #
 # The live window of a training job (#83). A training run has no video to show, so it had no
 # window at all and Foreground showed nothing for as long as it ran. This one shows how far
-# the run has got, how the scores are moving, and the picture the trainer last drew of what
-# the model finds.
+# the run has got, how the scores are moving, and the picture the trainer last drew.
 #
 # It listens to what the engine already reports to MARP and asks the engine for nothing, so
 # every training engine gets a window and none of them knows it.
@@ -32,7 +31,8 @@ from marp_inference_worker.watch.switch import LiveWatch
 _EVERY_S = 1.0
 
 # What Ultralytics draws in the run's folder, best first: the model's own answers on
-# pictures it is tested with, then the pictures it is learning from.
+# pictures it is tested with, then the pictures it is learning from. The first are drawn only
+# when a run may be ending, so the second are what most of a run shows.
 _SAMPLES = ("val_batch*_pred.jpg", "train_batch*.jpg")
 
 # How many epochs of scores the window keeps.
@@ -131,6 +131,8 @@ class TrainingWatch:
                 "elapsed_s": round(time.time() - self._started_at, 1),
                 # Changes when there is a new picture, which is when the page asks for it.
                 "sample": drawn_at,
+                # Training pictures carry the right answers, not the model's, and the page says so.
+                "sample_shows": None if drawn is None else "found" if drawn.name.startswith("val_") else "learning",
             }
 
     # _open()

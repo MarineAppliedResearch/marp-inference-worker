@@ -5,7 +5,7 @@
   Author: Isaac Travers
 
   What a training job shows in its live window (#83): how far the run has got, how its
-  scores are moving, and the picture the trainer last drew of what the model finds.
+  scores are moving, and the picture the trainer last drew.
 
   Served by the display server beside live.html and fed the same way: it posts to /next and
   is given the newest packet. Every packet is the whole picture, so a window opened or
@@ -53,7 +53,7 @@
 </div>
 <div id="main">
   <div id="picture">
-    <span class="soft" id="picturesays">What the model finds</span>
+    <span class="soft" id="picturesays">Pictures</span>
     <div><img id="sample" alt="" hidden><span id="empty">A picture appears once the trainer has drawn one.</span></div>
   </div>
   <div id="chart">
@@ -160,10 +160,13 @@
     // Asked for only when there is a new one.
     if (packet.sample && packet.sample !== shownSample) {
       shownSample = packet.sample;
+      const says = packet.sample_shows === 'found'
+        ? 'What the model finds' : 'What it is learning from, with the right answers drawn on';
       const picture = new Image();
       picture.onload = () => {
         at('sample').src = picture.src;
         at('sample').hidden = false;
+        at('picturesays').textContent = says;
         at('empty').style.display = 'none';
       };
       picture.src = `/sample?drawn=${packet.sample}`;

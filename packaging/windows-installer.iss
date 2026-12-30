@@ -125,6 +125,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   Parameters: String;
+  Before: String;
+  BackCode: Integer;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -149,8 +151,18 @@ begin
   begin
     SaveStringToFile(ExpandConstant('{app}\setup.log'),
       'Bootstrap process exited with code ' + IntToStr(ResultCode) + '.' + #13#10, True);
+    { Setup stopped the worker that was here. Put it back before the message below, which
+      waits for somebody to read it. Run from here because a setup window that is closed
+      cannot do it itself. }
+    WizardForm.StatusLabel.Caption := 'Setup did not finish. Starting the worker that was here before...';
+    Before := '';
+    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), ExpandConstant(
+        '-NoProfile -ExecutionPolicy Bypass -File "{tmp}\marp-worker-payload\bootstrap-windows.ps1" ' +
+        '-PayloadRoot "{tmp}\marp-worker-payload" -InstallRoot "{app}" -GoBack'),
+        '', SW_HIDE, ewWaitUntilTerminated, BackCode) and (BackCode = 0) then
+      Before := 'The worker that was already on this computer has been started again.' + #13#10;
     MsgBox('MARP Worker Setup {#WorkerVersion} ({#WorkerRevision}) failed.' + #13#10 +
-      'Error details are saved in:' + #13#10 +
+      Before + 'Error details are saved in:' + #13#10 +
       ExpandConstant('{app}\setup.log'), mbError, MB_OK);
     RaiseException('MARP Worker Setup {#WorkerVersion} ({#WorkerRevision}) failed.');
   end;

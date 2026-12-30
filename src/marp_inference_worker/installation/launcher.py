@@ -11,6 +11,17 @@ from pathlib import Path, PurePosixPath
 import httpx
 
 from marp_inference_worker.installation import server_trust
+from marp_inference_worker.installation.versions import remove_old_versions
+from marp_inference_worker.system import worker_log
+from marp_inference_worker.system.worker_log import LOG
+
+
+# How long a version has to answer after it is started. It loads PyTorch first, which on a
+# slow disk takes over a minute; setup waits as long.
+_HEALTHY_WITHIN_S = 180.0
+
+# The tray icon this process put up, so it can be taken down before another replaces it.
+_TRAY = None
 
 
 def _read_json(path: Path) -> dict:
@@ -43,6 +54,10 @@ def _start(version: str, install_root: Path, state_dir: Path, config: dict) -> s
     environment["MARP_WORKER_INSTALL_ROOT"] = str(install_root)
     environment["MARP_COORDINATOR_URL"] = str(config["coordinator_url"])
     environment["MARP_WORKER_API_PORT"] = str(config.get("api_port", 8010))
+    # Each version brings its own browser, and the one before it is removed.
+    chromium = install_root / "versions" / version / "chromium" / "chrome.exe"
+    if chromium.is_file():
+        environment["MARP_CHROMIUM_PATH"] = str(chromium)
     return subprocess.Popen(
         [str(executable), "--screen", str(config.get("screen", "off"))],
         cwd=executable.parent,
@@ -50,7 +65,7 @@ def _start(version: str, install_root: Path, state_dir: Path, config: dict) -> s
     )
 
 
-def _healthy(process: subprocess.Popen, port: int, timeout_s: float = 30.0) -> bool:
+def _healthy(process: subprocess.Popen, port: int, timeout_s: float = _HEALTHY_WITHIN_S) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -131,10 +146,12 @@ def _start_tray(port: int, state_dir: Path):
         pass
 
     def run() -> None:
+        global _TRAY
         try:
             from marp_inference_worker.installation.tray import WorkerTray
 
-            WorkerTray(port).run()
+            _TRAY = WorkerTray(port)
+            _TRAY.run()
         except Exception:
             # Nowhere useful to report this: the worker's own log belongs to the
             # child process, and a volunteer cannot act on it either way.
@@ -143,6 +160,102 @@ def _start_tray(port: int, state_dir: Path):
     thread = threading.Thread(target=run, daemon=True, name="marp-tray")
     thread.start()
     return thread
+
+
+# _Adopted
+# A worker another launcher started, watched by this one.
+# It is not this process's child, so there is no exit code to read. The files the worker
+# leaves behind say whether it wants starting again, which is all the code was used for.
+class _Adopted:
+
+    # Inputs: the worker's process id.
+    def __init__(self, pid: int) -> None:
+
+        import psutil
+
+        self._process = psutil.Process(pid)
+
+    # poll()
+    # Output: None while the worker runs, as a child process answers.
+    def poll(self) -> int | None:
+
+        return None if self._process.is_running() else 0
+
+    # wait()
+    # Waits for the worker to end.
+    # Output: 75, "start me again"; the caller acts on it only when a file says why.
+    def wait(self) -> int:
+
+        self._process.wait()
+        return 75
+
+
+# _hand_over()
+# Starts the new version's own launcher, to take over from this one.
+# Inputs: the version, the install and state folders, the worker's process id, the arguments.
+# Output: True once it is running.
+#
+# This process runs from the version being replaced, which Windows will not let anybody
+# remove while it does. The new launcher watches the worker already running, so nothing is
+# interrupted. If it cannot start, this one carries on and the old version simply stays.
+def _hand_over(version: str, install_root: Path, state_dir: Path, worker_pid: int, args) -> bool:
+
+    python = _entrypoint(install_root / "versions" / version).parent / "python.exe"
+    if not python.is_file():
+        return False
+    environment = os.environ.copy()
+    environment["MARP_WORKER_INSTALL_ROOT"] = str(install_root)
+    environment["MARP_WORKER_STATE_DIR"] = str(state_dir)
+    command = [str(python), "-m", "marp_inference_worker.installation.launcher",
+               "--adopt", str(worker_pid), "--after", str(os.getpid())]
+    if args.screen:
+        command += ["--screen", args.screen]
+    if args.no_tray:
+        command += ["--no-tray"]
+    try:
+        successor = subprocess.Popen(
+            command, env=environment, cwd=install_root, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        # One that is going to fail fails at once, on an import.
+        time.sleep(3.0)
+        return successor.poll() is None
+    except OSError:
+        return False
+
+
+# _wait_until_gone()
+# Waits for the launcher this one replaces to end, so its version can be removed.
+# Inputs: its process id and how long to wait. Output: none.
+def _wait_until_gone(pid: int, timeout_s: float = 30.0) -> None:
+
+    import psutil
+
+    try:
+        psutil.Process(pid).wait(timeout=timeout_s)
+    except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+        pass
+
+
+# _tidy_when_healthy()
+# Removes old versions once the running one has been seen to answer.
+# Inputs: the worker's process, its port, the install and state folders.
+# Output: none. Runs on a thread of its own: starting up can take minutes.
+def _tidy_when_healthy(process, port: int, install_root: Path, state_dir: Path) -> None:
+
+    def tidy() -> None:
+        try:
+            if _healthy(process, port):
+                for removed in remove_old_versions(install_root, state_dir):
+                    LOG.info("removed version %s, which is no longer used", removed)
+            else:
+                LOG.error("the worker has not answered in %d seconds", _HEALTHY_WITHIN_S)
+        except Exception as error:
+            # Disk space is not worth the launcher, which is what keeps the worker running.
+            LOG.error("could not remove old versions: %s: %s", type(error).__name__, error)
+
+    threading.Thread(target=tidy, daemon=True, name="marp-tidy").start()
 
 
 def main() -> int:
@@ -154,6 +267,10 @@ def main() -> int:
     # is the whole of #57. The switch is for a service account or a headless box
     # where there is nothing to put an icon in.
     parser.add_argument("--no-tray", action="store_true")
+
+    # Given by the launcher of the version before, when it hands a running worker over.
+    parser.add_argument("--adopt", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--after", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     install_root = Path(os.environ.get("MARP_WORKER_INSTALL_ROOT") or local_app_data / "MARP" / "Worker")
@@ -178,10 +295,15 @@ def main() -> int:
         )
         response.raise_for_status()
         return 0
+    # Taking over from the launcher of the version before. It ends first, which frees its
+    # tray icon and its files.
+    if args.after:
+        _wait_until_gone(args.after)
+
     # A worker is already up: retarget its screen, make sure it has an icon,
     # and stay alive only for as long as the tray needs. Returning straight
     # away here is what left a running worker with no icon.
-    if args.screen and _set_running_screen_mode(port, args.screen):
+    if args.adopt is None and args.screen and _set_running_screen_mode(port, args.screen):
         if args.no_tray:
             return 0
 
@@ -198,7 +320,11 @@ def main() -> int:
     if not args.no_tray:
         _start_tray(port, state_dir)
 
+    # A file of its own: two processes cannot share one that is replaced when it is full.
+    worker_log.start(state_dir, "launcher", keep_for_marp=False)
+
     restart_path = state_dir / "restart-requested"
+    adopted = _Adopted(args.adopt) if args.adopt is not None else None
     while True:
         # Read again on every start: "Change server..." in the tray rewrites the
         # address and restarts the worker through this loop (2026-12-24).
@@ -213,13 +339,24 @@ def main() -> int:
 
         if pending:
             _write_json(active_path, {"release": selected})
-        process = _start(selected, install_root, state_dir, config)
+        if adopted is not None:
+            process, adopted, pending = adopted, None, None
+            LOG.info("watching over version %s, already running", selected)
+        else:
+            LOG.info("starting version %s", selected)
+            process = _start(selected, install_root, state_dir, config)
 
         if pending:
             if _healthy(process, port):
                 pending_path.unlink(missing_ok=True)
                 _write_json(result_path, {"update_state": "succeeded", "version": selected})
+                LOG.info("version %s answers; it replaces %s", selected, previous)
+                if _hand_over(selected, install_root, state_dir, process.pid, args):
+                    if _TRAY is not None:
+                        _TRAY.stop()
+                    return 0
             else:
+                LOG.error("version %s did not answer; going back to %s", selected, previous)
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=10)
@@ -228,11 +365,15 @@ def main() -> int:
                 _write_json(result_path, {
                     "update_state": "rolled_back",
                     "version": previous,
+                    # Which one failed, so the worker does not try it again in a minute.
+                    "refused": selected,
                     "message": f"version {selected} did not acknowledge health",
                 })
                 process = _start(previous, install_root, state_dir, config)
 
+        _tidy_when_healthy(process, port, install_root, state_dir)
         exit_code = process.wait()
+        LOG.info("the worker ended with code %s", exit_code)
         # 75 is "start me again": for an update waiting to be switched to, or a
         # server change the worker asked for.
         if exit_code == 75 and (pending_path.is_file() or restart_path.is_file()):

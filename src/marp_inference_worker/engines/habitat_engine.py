@@ -113,17 +113,13 @@ class HabitatEngine(BaseEngine):
         return model
 
     # open_watch()
-    # Opens the live window the species engine draws in, when the runner asked for one.
-    # Inputs: the job context, the spec, its params, the substrates, the video geometry, the first frame.
-    # Output: a started WatchDisplay, or None when the machine runs headless or the window failed.
+    # Opens the live window the species engine draws in, in the mode the volunteer chose.
+    # Inputs: the mode, the job context, the spec, its params, the substrates, the video geometry
+    #   and the first frame.
+    # Output: a started WatchDisplay, or None when the window failed.
     # One window for every model run: the machine's screen mode decides, not the engine.
-    def open_watch(self, ctx: JobContext, spec: Mapping[str, Any], params: Mapping[str, Any],
+    def open_watch(self, screen_mode: str, ctx: JobContext, spec: Mapping[str, Any], params: Mapping[str, Any],
                    substrates: list[str], geometry: Any, start_frame: int) -> Any:
-
-        # The runner sets this only when the machine is in a display mode.
-        screen_mode = str(params.get("_watch_screen_mode", "off"))
-        if screen_mode not in {"window", "fullscreen"}:
-            return None
 
         # Imported here, as the species engine does, so a headless run never loads the display.
         from marp_inference_worker.watch import WatchDisplay
@@ -187,8 +183,12 @@ class HabitatEngine(BaseEngine):
         model = self.build_model(len(substrates), int(rules["input_size"]), Path(str(params["model_path"])))
         model.to(device).eval()
 
-        # The live window, in a list so the frame loop can drop it if it stops answering.
-        watch = [self.open_watch(ctx, spec, params, substrates, geometry, start_frame)]
+        # The live window, there or not as the volunteer last chose (#83).
+        from marp_inference_worker.watch.switch import LiveWatch
+
+        watch = LiveWatch(
+            Path(ctx.checkpoint_dir).parent, str(params.get("_watch_screen_mode", "off")),
+            lambda mode: self.open_watch(mode, ctx, spec, params, substrates, geometry, start_frame))
 
         # The habitat crop as the window draws a box: centre, width and height, 0..1 of the frame.
         crop_box = [(crop.x0 + crop.x1) / 2, (crop.y0 + crop.y1) / 2, crop.x1 - crop.x0, crop.y1 - crop.y0]
@@ -245,10 +245,8 @@ class HabitatEngine(BaseEngine):
             for f in frames_in:
                 read_upto[0] = f.index
                 # Every frame is offered; the window skips what it cannot draw, without waiting.
-                if watch[0] is not None and not watch[0].present(
-                        f, f.index, crop_track(), range_start=start_frame, range_end=end_frame):
-                    watch[0].close()
-                    watch[0] = None
+                if watch.showing():
+                    watch.present(f, f.index, crop_track(), range_start=start_frame, range_end=end_frame)
                 yield f
 
         # Scores a batch and keeps its numbers.
@@ -285,8 +283,7 @@ class HabitatEngine(BaseEngine):
                 score(batch_frames)
         finally:
             capture.release()
-            if watch[0] is not None:
-                watch[0].close()
+            watch.close()
 
         # The stretches, and every frame's scores beside them.
         ctx.report_progress(last_index - start_frame + 1, expected, "frames", phase="reducing")

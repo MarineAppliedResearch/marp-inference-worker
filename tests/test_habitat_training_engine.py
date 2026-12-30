@@ -71,6 +71,10 @@ class Context:
 
         self.metrics.append((step, phase, dict(metrics)))
 
+    def report_live(self, through_frame, rows=None, tracks=None, growing=None, frame=None) -> None:
+
+        pass
+
     def report_settings(self, engine, settings, ignored) -> None:
 
         self.settings.append((engine, dict(settings), dict(ignored)))

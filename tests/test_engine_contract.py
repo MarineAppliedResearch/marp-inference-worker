@@ -141,6 +141,9 @@ def test_context_protocol_is_the_only_thing_engines_are_given() -> None:
         # answers "should I keep going", which tells the engine nothing about
         # MARP. Still a closed list -- it grew by one, deliberately.
         "wait_while_paused",
+        # Outbound, like report_progress: what the engine has found so far
+        # (MARP_API#393). It tells the engine nothing.
+        "report_live",
     }
 
 

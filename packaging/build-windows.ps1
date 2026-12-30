@@ -9,7 +9,10 @@ param(
     [string]$EnrollmentCode,
     [string]$SigningCertificateThumbprint,
     [switch]$Development,
-    [switch]$SkipEnrollmentCheck
+    [switch]$SkipEnrollmentCheck,
+    # Builds only what installed workers update themselves from: no installer, so no Inno
+    # Setup and no server address. This is what the release job on GitHub runs.
+    [switch]$UpdatePackageOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -232,6 +235,7 @@ try {
     Assert-LastExit 'Reading the worker revision'
     $WorkerRevision = $WorkerCommit.Substring(0, 8)
 
+    if (-not $UpdatePackageOnly) {
     $CoordinatorUrl = Resolve-BuildSetting -Provided $CoordinatorUrl `
         -Environment 'MARP_COORDINATOR_URL' -LocalFile 'coordinator-url.txt' `
         -What 'coordinator address' `
@@ -245,6 +249,7 @@ try {
     }
     if ($EnrollmentCode -and -not $SkipEnrollmentCheck) { Assert-EnrollmentCodeAccepted $CoordinatorUrl $EnrollmentCode }
     if (-not $EnrollmentCode) { Write-Host 'No enrolment code: workers from this installer join the server openly.' }
+    }
     if (-not $Version) {
         $ProjectText = Get-Content -LiteralPath (Join-Path $Repository 'pyproject.toml') -Raw
         $Version = [regex]::Match($ProjectText, '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
@@ -321,6 +326,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'vcredist-windows-x64.lock.json') -Destination $Payload
     [ordered]@{
         version = $Version
+        platform = 'windows'
+        architecture = 'x86_64'
         compute_runtimes = @('cu126', 'cu128', 'cu118', 'cpu')
         worker_commit = $WorkerCommit
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Payload 'bootstrap-manifest.json') -Encoding utf8
@@ -359,6 +366,27 @@ try {
     } finally { Pop-Location }
     Copy-Item -LiteralPath (Join-Path $PlayerSource 'release\host') -Destination $Payload -Recurse
     Rename-Item -LiteralPath (Join-Path $Payload 'host') -NewName 'player'
+
+    # The package an installed worker updates itself from: this payload, zipped, and a
+    # release.json saying what it is. MARP reads release.json to offer it to its workers.
+    $UpdateDir = New-Item -ItemType Directory -Force -Path (Join-Path $OutputRoot 'update')
+    $Package = Join-Path $UpdateDir "marp-worker-$Version-windows-x86_64.zip"
+    [IO.Compression.ZipFile]::CreateFromDirectory($Payload, $Package)
+    $Packed = Get-Item -LiteralPath $Package
+    [ordered]@{
+        version = $Version
+        platform = 'windows'
+        architecture = 'x86_64'
+        # As a running worker names its runtime to MARP (platform_info.py), which is how
+        # MARP matches a release to a worker. Not the names the locks go by.
+        compute_runtimes = @('cuda12.6', 'cuda12.8', 'cuda11.8', 'cpu')
+        file = $Packed.Name
+        size_bytes = $Packed.Length
+        sha256 = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash.ToLowerInvariant()
+        worker_commit = $WorkerCommit
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $UpdateDir 'release.json') -Encoding ascii
+    Write-Host "Built $Package ($($Packed.Length) bytes)"
+    if ($UpdatePackageOnly) { return }
 
     if (-not $IsccPath) {
         # Any installed major version, not just 6.

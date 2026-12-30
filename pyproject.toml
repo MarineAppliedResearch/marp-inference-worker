@@ -1,6 +1,6 @@
 [project]
 name = "marp-inference-worker"
-version = "0.1.39"
+version = "0.1.40"
 description = "Agnostic MARP inference worker service."
 # 3.12 deliberately, not newer: torch and ultralytics wheels lag new Python
 # releases, and 3.11 is what the previous environment was built against and no
@@ -76,7 +76,7 @@ marp-worker-launcher = "marp_inference_worker.installation.launcher:main"
 # window had never opened. Shipping it with the module that serves it means no
 # build step can leave it out.
 [tool.setuptools.package-data]
-"marp_inference_worker.watch" = ["live.html", "marp-mark.png"]
+"marp_inference_worker.watch" = ["live.html", "training.html", "marp-mark.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -25,6 +25,10 @@ import time
 # Path types the state directory.
 from pathlib import Path
 
+# The log, and the version it says is starting.
+from marp_inference_worker.jobs.worker_state import worker_version
+from marp_inference_worker.system import worker_log
+
 
 # Environment variable holding the worker's service token.
 # The only secret a worker is given. Never logged, never written to disk, and
@@ -62,6 +66,12 @@ def build_runner(screen_mode: str = "window", slot_count: int | None = None):
 
     # State and its protected credential survive versions and restarts.
     state_dir = Path(os.environ.get(_STATE_DIR_ENV) or (Path("data") / "worker"))
+
+    # Models an earlier version cached for itself are used by this one (#86).
+    if os.environ.get("MARP_WORKER_INSTALL_ROOT"):
+        from marp_inference_worker.models.model_cache import adopt_version_caches
+
+        adopt_version_caches(Path(os.environ["MARP_WORKER_INSTALL_ROOT"]) / "versions")
 
     # One token configures the worker.
     # And one address to reach MARP at.
@@ -113,9 +123,9 @@ def join_until_joined(coordinator_url: str, state_dir: Path, wait_s: float = 30.
     while needs_activation(coordinator_url, state_dir):
         try:
             result = activate(coordinator_url, None, state_dir)
-            print(f"Joined {coordinator_url} as worker {result['worker_id']}", flush=True)
+            worker_log.LOG.info("joined %s as worker %s", coordinator_url, result["worker_id"])
         except Exception as error:
-            print(f"Could not join {coordinator_url} yet ({type(error).__name__}: {error}); trying again", flush=True)
+            worker_log.LOG.error("could not join %s yet (%s: %s); trying again", coordinator_url, type(error).__name__, error)
             time.sleep(wait_s)
 
 
@@ -128,7 +138,21 @@ def join_until_joined(coordinator_url: str, state_dir: Path, wait_s: float = 30.
 # is its own child process, which the runner already gives it.
 def start_worker(screen_mode: str = "window", slot_count: int | None = None):
 
+    # The log first, so whatever goes wrong while the rest is built is in it.
+    state_dir = Path(os.environ.get(_STATE_DIR_ENV) or (Path("data") / "worker"))
+    outbox = worker_log.start(state_dir)
+    worker_log.LOG.info("worker %s starting", worker_version())
+
     runner = build_runner(screen_mode, slot_count)
+
+    # And to MARP, once this worker has an id there to send it under.
+    def send(lines) -> None:
+
+        if runner.identity is None or runner.identity.worker_id is None:
+            raise RuntimeError("not enrolled yet")
+        runner._client.post_logs(runner.identity.worker_id, worker_version(), lines)
+
+    worker_log.LogSender(outbox, send).start()
 
     # Daemon, so a stopped API server does not leave the loop running. The
     # runner's own jobs are separate processes and are stopped through it.

@@ -96,7 +96,17 @@ def main(argv: list[str]) -> int:
     end_frame = int(frame_range.get("end_frame", start_frame))
     ctx.report_progress(0, max(0, end_frame - start_frame), "frames", phase="starting")
 
+    # A training job's window, there from the start so a long dataset fetch shows too (#83).
+    training_watch = None
+
     try:
+        if _is_training(engine_registry, str(spec["engine"])):
+            from marp_inference_worker.watch.training import TrainingWatch
+
+            training_watch = TrainingWatch(spec, workspace, lambda message: ctx.log(message, level="warning"))
+            ctx.on_event = training_watch.heard
+            training_watch.start()
+
         # A training job's dataset is fetched here, in the job's own process, so
         # the runner keeps heartbeating everything on the machine while it runs
         # and the transfer is cancellable like any other part of the job (A8).
@@ -148,6 +158,24 @@ def main(argv: list[str]) -> int:
             },
         )
         return 1
+
+    finally:
+        if training_watch is not None:
+            ctx.on_event = None
+            training_watch.close()
+
+
+# _is_training()
+# Whether an engine trains models rather than running them.
+# Inputs: the engine registry and the engine's name.
+# Output: True for a training engine; False for any other, or one that is not known.
+def _is_training(engine_registry: Any, name: str) -> bool:
+
+    try:
+        return engine_registry.get_job_engine(name).describe().get("kind") == "training"
+    except Exception:
+        # An unknown engine is refused below, with the reason.
+        return False
 
 
 # _FetchStopped

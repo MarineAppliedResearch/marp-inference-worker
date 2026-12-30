@@ -17,6 +17,9 @@
 # hashlib verifies a cached artifact against its expected sha256.
 import hashlib
 
+# os reads where the worker keeps its state, and marks a model as just used.
+import os
+
 # shutil copies local-file artifacts into the cache.
 import shutil
 
@@ -33,8 +36,106 @@ from typing import Callable
 from marp_inference_worker.models.model_spec import ModelSpec
 
 
-# Root folder used for local model artifact cache storage.
+# The cache used by a checkout, which has no state directory of its own.
 _CACHE_ROOT = Path("models") / "cache"
+
+
+# How much disk the cache may hold before the models used longest ago are removed.
+#
+# Nothing used to be removed at all. A model is about 130 MB, so this is every model a
+# computer is likely to be given, and a removed one is simply fetched again.
+_CACHE_LIMIT_BYTES = 10 * 1000 * 1000 * 1000
+
+
+# cache_root()
+# Where models are cached.
+# Inputs: none; reads MARP_WORKER_STATE_DIR.
+# Output: a folder every version of an installed worker shares.
+#
+# It was a path relative to the running version, so every upgrade fetched every model
+# again and left the old copies behind (#86).
+def cache_root() -> Path:
+
+    state_dir = os.environ.get("MARP_WORKER_STATE_DIR")
+    return Path(state_dir) / "models" if state_dir else _CACHE_ROOT
+
+
+# adopt_version_caches()
+# Moves models cached inside old versions into the shared cache.
+# Inputs: the folder holding the versions.
+# Output: how many models were moved.
+# Use this at start. A copy the shared cache already has is removed. Never fatal: a
+# model left behind is fetched again, which is what always happened before.
+def adopt_version_caches(versions: Path) -> int:
+
+    moved = 0
+    root = cache_root()
+    for old in versions.glob("*/runtime/Scripts/models/cache/*"):
+        try:
+            if not old.is_dir():
+                continue
+            if (root / old.name).exists():
+                shutil.rmtree(old)
+                continue
+            root.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(root / old.name))
+            moved += 1
+        except OSError:
+            continue
+    return moved
+
+
+# _cached_models()
+# Every cached model, the one used longest ago first.
+# Inputs: none. Output: (last used, bytes, folder) for each.
+def _cached_models() -> list[tuple[float, int, Path]]:
+
+    models = []
+    try:
+        folders = [folder for folder in cache_root().iterdir() if folder.is_dir()]
+    except OSError:
+        return []
+    for folder in folders:
+        try:
+            files = [file.stat() for file in folder.iterdir() if file.is_file()]
+        except OSError:
+            continue
+        if files:
+            models.append((max(f.st_mtime for f in files), sum(f.st_size for f in files), folder))
+    return sorted(models, key=lambda model: model[0])
+
+
+# cache_report()
+# How much the model cache holds, for MARP.
+# Inputs: none. Output: a JSON-safe mapping.
+def cache_report() -> dict[str, int]:
+
+    models = _cached_models()
+    return {"bytes": sum(size for _used, size, _folder in models), "models": len(models)}
+
+
+# trim_cache()
+# Removes the models used longest ago until the cache is within its limit.
+# Inputs: the cache key that must stay, which is the one just asked for.
+# Output: how many were removed.
+def trim_cache(keep: str) -> int:
+
+    models = _cached_models()
+    held = sum(size for _used, size, _folder in models)
+    removed = 0
+    for _used, size, folder in models:
+        if held <= _CACHE_LIMIT_BYTES:
+            break
+        if folder.name == keep:
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            # A job has it open. It goes next time.
+            continue
+        held -= size
+        removed += 1
+    return removed
 
 
 # How long a fetch may stall before it is abandoned, in seconds.
@@ -131,8 +232,8 @@ def get_artifact_cache_path(model_spec: ModelSpec) -> Path:
         suffix = ".pt" if model_spec.artifact.format in {"pt", "ultralytics_pt"} else ".bin"
         artifact_name = f"{artifact_name}{suffix}"
 
-    # Return models/cache/<key>/<artifact_name>.
-    return _CACHE_ROOT / cache_key / artifact_name
+    # Return <cache root>/<key>/<artifact_name>.
+    return cache_root() / cache_key / artifact_name
 
 
 # is_remote_url()
@@ -225,6 +326,12 @@ def ensure_artifact_cached(
     # the hash, so a mismatch here means the file is corrupt rather than stale.
     if artifact_path.is_file():
         verified_sha256 = _verify_if_expected(artifact_path, expected_sha256)
+
+        # Marked as used now, so the models removed for space are the ones nobody needs.
+        try:
+            os.utime(artifact_path)
+        except OSError:
+            pass
         return {
             "cache_key": cache_key,
             "artifact_path": str(artifact_path),
@@ -259,6 +366,9 @@ def ensure_artifact_cached(
     except ArtifactHashMismatch:
         artifact_path.unlink(missing_ok=True)
         raise
+
+    # One more model has arrived, so this is when the cache can have grown too big.
+    trim_cache(keep=cache_key)
 
     # Return normalized cache state metadata.
     return {

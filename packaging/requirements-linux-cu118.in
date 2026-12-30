@@ -1,0 +1,48 @@
+# The worker source is installed separately from the packaged source archive.
+# Keep this input to third-party runtime dependencies only: a bare `.` would
+# resolve against PowerShell's launch directory on a volunteer computer.
+fastapi
+uvicorn[standard]
+pydantic
+httpx
+ultralytics==8.4.145
+opencv-python
+psutil
+nvidia-ml-py
+loguru
+scipy
+lap
+cython-bbox
+cython
+filterpy
+# The habitat substrate model (MARP_API#287), pinned as in pyproject.toml.
+timm==1.0.30
+safetensors==0.8.0
+# The system-tray icon the volunteer controls the worker from (#57), and the
+# library that draws its bitmap. Pillow already arrives through ultralytics;
+# it is named here because tray.py imports it directly, and a dependency you
+# import is one you declare rather than one you inherit.
+pystray
+pillow
+
+# Held to the versions in requirements-windows-cu126.lock.txt. A fresh Linux resolve
+# picks newer ones, and a pool where a Linux worker and a Windows worker run
+# different versions can return two different answers to the same job spec without
+# announcing it. `ultralytics-platform` is the one that matters -- it is in the
+# inference path, and VP1 has already drifted to 0.1.48 against a lock saying 0.1.40.
+# The rest are pinned for reproducibility rather than because they are known to
+# affect detections.
+ultralytics-platform==0.1.40
+filelock==3.32.6
+fsspec==2026.7.0
+idna==3.19
+urllib3==2.7.0
+
+# torch 2.7.1, the one variant that is not on the pool's 2.11.0, deliberately. It is
+# the newest torch built for CUDA 11.8, and CUDA 12 cannot use a driver older than 525.
+# The same trade as requirements-windows-cu118.in, for the same reason.
+#
+# Every other version matches the cu126 lock. To regenerate, copy that lock over this one,
+# delete its torch, torchvision and nvidia-*-cu12 entries, then compile.
+torch==2.7.1+cu118
+torchvision==0.22.1+cu118

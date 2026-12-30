@@ -16,6 +16,7 @@
 
 # json reads and writes the in-flight record used to report a lost job.
 import json
+import logging
 import os
 import socket
 
@@ -24,6 +25,9 @@ import time
 
 # threading runs the one-off size record of old cache entries off the loop (#320).
 import threading
+
+# datetime is the time here, for the hours an owner chose.
+from datetime import datetime
 
 # contextlib shapes the upload keep-alive as a `with` block (MARP_API#319).
 import contextlib
@@ -65,6 +69,7 @@ from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
 
 # What a crashed training attempt left on this machine to resume from (#91).
 from marp_inference_worker.jobs import local_checkpoint
+from marp_inference_worker.installation import schedule
 from marp_inference_worker.installation.platform_info import current_platform, installed_compute_runtime
 
 # Model caching, which verifies the artifact hash before use.
@@ -74,9 +79,13 @@ from marp_inference_worker.models.model_spec import ArtifactSpec, ModelSpec
 # Hardware discovery, so capabilities are discovered and not configured.
 from marp_inference_worker.system import device as device_module
 from marp_inference_worker.system.resource_monitor import get_gpu_telemetry, get_system_resources, read_gpu_load
+from marp_inference_worker.system.worker_log import LOG
 
 # The reduction registry, reported in capabilities.
 from marp_inference_worker.reduction import keyframes as keyframe_reduction
+
+# Where a running job looks for what the volunteer wants to see (#83).
+from marp_inference_worker.watch.switch import write_screen
 
 
 # How often a lease is held by heartbeat, in seconds.
@@ -133,6 +142,15 @@ _ULTRALYTICS_TASKS = {
 _UPDATE_CHECK_INTERVAL_S = 60.0
 
 
+# How often to check whether the owner's choice allows work, in seconds.
+_SCHEDULE_LOOK_S = 1.0
+
+
+# How long to wait after an update could not be built before trying again. Usually the
+# connection dropped part way, and what arrived is kept.
+_UPDATE_RETRY_S = 60.0 * 60.0
+
+
 # How long a paused job is held before it is stopped and handed back.
 # A volunteer pausing for a video call gets their machine back and keeps their
 # job; one who walks away does not hold a GPU and an attempt indefinitely.
@@ -162,6 +180,21 @@ def _artifact_landed_event(artifact: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": int(artifact.get("size_bytes", 0)),
         "epoch": int(artifact["epoch"]),
     }
+
+
+# _what_it_is()
+# Names a job's work for the log, in the terms a person knows it by.
+# Inputs: the job's spec.
+# Output: one line: the job, the engine, the project, dive and line, and the model.
+def _what_it_is(spec: dict[str, Any]) -> str:
+
+    session = spec.get("session_context") or {}
+    where = " ".join(f"{name} {session[key]}" for key, name in (("project", "project"), ("dive", "dive"), ("line", "line"))
+                     if session.get(key))
+    return ", ".join(part for part in (
+        f"job {(spec.get('params') or {}).get('_job_id')}", str(spec.get("engine")), where,
+        str((spec.get("model") or {}).get("name") or ""),
+    ) if part)
 
 
 # _failure_reason()
@@ -441,6 +474,9 @@ class JobRunner:
         # The screen mode the loop last acted on, so a switch to off is seen once.
         self._shown_screen_mode = screen_mode
 
+        # A mode chosen while jobs run reaches them at once, not at the next pass (#83).
+        self._state.on_screen_change(self._tell_jobs_the_screen_mode)
+
         # How many jobs this machine will run at once.
         #
         # This used to be the number of CUDA devices, which meant a single-card
@@ -471,6 +507,11 @@ class JobRunner:
         # divisor said four for a 5060 that measures one. The machine says what
         # it can do if it is allowed to run once.
         self._effective_slots = 1 if slot_count is None else self._slot_count
+
+        # How many places the job windows are laid out in (#89). The most this machine
+        # has run at once, remembered, so a window's place is the same all day.
+        self._layout_path = state_dir / "watch-layout.json"
+        self._layout_slots = self._read_layout_slots()
 
         # When a slot decision was last made. Zero so the first measurement
         # counts immediately; after that, one decision per interval so each is
@@ -511,8 +552,14 @@ class JobRunner:
 
         # This worker's durable identity.
         self.identity: WorkerIdentity | None = None
+
+        # An update in progress: the release, the version folder once it is built, and what
+        # went wrong if it could not be. Written by the thread that builds it.
         self._draining_for_update = False
-        self._desired_release: dict[str, Any] | None = None
+        self._update_release: dict[str, Any] | None = None
+        self._update_built: str | None = None
+        self._update_error: str | None = None
+        self._update_not_before = 0.0
         self._last_update_check = 0.0
 
     # capabilities()
@@ -533,7 +580,12 @@ class JobRunner:
             "engines": engine_registry.describe_engines(),
             "reductions": keyframe_reduction.available_reductions(),
             # The full hardware snapshot, so MARP sees the real machine.
-            "resources": {**resources, "dataset_cache": self._dataset_cache_report()},
+            "resources": {
+                **resources,
+                "dataset_cache": self._dataset_cache_report(),
+                # Beside the datasets, so a full disk is not blamed on those alone (#86).
+                "model_cache": model_cache.cache_report(),
+            },
         }
 
     # _dataset_cache_report()
@@ -843,19 +895,87 @@ class JobRunner:
 
         if free < _GPU_MEMORY_FLOOR_BYTES and self._effective_slots > 1:
             self._effective_slots -= 1
-            self._state.note_error(
+            self._state.note(
                 f"GPU memory down to {free / 2**30:.1f} GB free; taking {self._effective_slots} at a time"
             )
         elif (busy < _GPU_BUSY_TARGET and free >= _GPU_MEMORY_RESERVE_BYTES
                 and self._effective_slots < self._slot_count):
             self._effective_slots += 1
-            self._state.note_error(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
+            self._state.note(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
 
         # Publish it, so `/status` reports free slots against what the worker
         # will actually take rather than against the ceiling.
         self._state.set_permitted_slots(self._effective_slots)
 
         return self._effective_slots
+
+    # _read_layout_slots()
+    # How many windows this machine was laid out for last time.
+    # Inputs: none. Output: at least 1, and never more than the machine's slots.
+    def _read_layout_slots(self) -> int:
+
+        try:
+            places = int(json.loads(self._layout_path.read_text(encoding="utf-8"))["places"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 1
+        return max(1, min(places, self._slot_count))
+
+    # _window_places()
+    # How many places the job windows are laid out in.
+    # Inputs: none. Output: at least 1.
+    # It only grows, and is remembered across restarts (#89). Windows used to follow the
+    # number of jobs running, so every one on screen moved whenever a job started or
+    # ended. While a new machine is still finding out how many it can run, a window
+    # already up keeps its place and the next job in its slot takes the new one.
+    def _window_places(self) -> int:
+
+        if self._effective_slots > self._layout_slots:
+            self._layout_slots = self._effective_slots
+            try:
+                self._layout_path.parent.mkdir(parents=True, exist_ok=True)
+                self._layout_path.write_text(json.dumps({"places": self._layout_slots}), encoding="utf-8")
+            except OSError as error:
+                self._state.note(f"could not remember the window layout: {error}")
+        return self._layout_slots
+
+    # _tell_jobs_the_screen_mode()
+    # Tells every running job what the volunteer wants to see now (#83).
+    # Inputs: none. Output: none.
+    # Called from the control page's thread, so it works on a copy of the jobs.
+    def _tell_jobs_the_screen_mode(self) -> None:
+
+        mode, asked = self._state.screen_mode(), self._state.screen_asked()
+        for job in list(self._jobs_by_slot.values()):
+            try:
+                write_screen(Path(job.workspace), mode, asked)
+            except OSError as error:
+                self._state.note(f"could not tell job {job.attempt_id} the screen mode: {error}")
+
+    # _follow_the_schedule()
+    # Keeps to the times the owner lets this worker work. Runs on its own thread.
+    # Inputs: none. Output: none.
+    # Looked at every second rather than by the loop, which can be ten seconds away:
+    # somebody who sits down at their computer wants it now.
+    def _follow_the_schedule(self) -> None:
+
+        while not self._should_exit:
+            self._keep_to_the_schedule()
+            time.sleep(_SCHEDULE_LOOK_S)
+
+    # _keep_to_the_schedule()
+    # Checks the owner's choice once and acts on a change.
+    # Inputs: none. Output: none.
+    def _keep_to_the_schedule(self) -> None:
+
+        try:
+            choice = schedule.read(self._state_dir)
+            reason = schedule.why_not_now(choice, datetime.now(), schedule.idle_seconds())
+            if self._state.set_schedule(choice, reason):
+                self._state.note(reason if reason else "working again: the owner's times allow it")
+                self._apply_pause_to_running_jobs()
+        except Exception as error:
+            # Being unable to tell must not stop the worker, or this check.
+            self._state.note_error(f"could not check when this worker may run: {type(error).__name__}: {error}")
 
     # _next_free_slot()
     # Returns the lowest free slot index.
@@ -943,6 +1063,10 @@ class JobRunner:
         # MARP itself it always does. An enrolment that raised here used to end
         # this thread with no error shown: the worker sat idle for good, and the
         # crashed training it could have resumed was never taken back.
+        # The owner's times hold from the first moment, joined or not.
+        self._keep_to_the_schedule()
+        threading.Thread(target=self._follow_the_schedule, name="schedule", daemon=True).start()
+
         while not self._enrol_at_start():
             if self._should_exit:
                 return
@@ -974,9 +1098,10 @@ class JobRunner:
                 self._service_running_jobs()
 
                 self._check_for_update()
-                if self._draining_for_update and not self._jobs_by_slot and not self._preparing:
-                    self._stage_requested_update()
-                    return
+                if self._service_update():
+                    # The stable launcher owns switching versions and rollback. Exit 75 is
+                    # its explicit instruction to consume pending-update.json.
+                    os._exit(75)
 
                 # Only ask for work when there is somewhere to put it.
                 if not self._draining_for_update and self.free_slots() > 0:
@@ -1003,6 +1128,15 @@ class JobRunner:
                 self._state.note_error(f"{type(error).__name__}: {error}")
                 time.sleep(_ERROR_BACKOFF_S)
 
+    # _check_for_update()
+    # Asks MARP whether there is a newer version, and starts building it when there is.
+    # Inputs: True to ask now rather than on the interval.
+    # Output: none.
+    #
+    # Two ways to be given one. An operator can name a release for this worker, older or
+    # newer. Otherwise the worker takes the latest release MARP has for its kind of computer
+    # as soon as there is one ahead of it, so an update reaches a volunteer without anybody
+    # doing anything on their computer.
     def _check_for_update(self, force: bool = False) -> None:
         if self.identity is None or self.identity.worker_id is None:
             return
@@ -1010,66 +1144,141 @@ class JobRunner:
         if not force and now - self._last_update_check < _UPDATE_CHECK_INTERVAL_S:
             return
         self._last_update_check = now
-        system, architecture = current_platform()
         report_path = self._state_dir / "switch-result.json"
         report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
-        response = self._client.check_in(
-            self.identity.worker_id,
-            worker_version(),
-            system,
-            architecture,
-            installed_compute_runtime(),
-            update_state=report.get("update_state"),
-            update_message=report.get("message"),
+        response = self._check_in(
+            report.get("update_state") or ("updating" if self._update_release else None),
+            report.get("message"),
         )
         if report:
+            if report.get("refused"):
+                self._refuse_release(str(report["refused"]))
             report_path.unlink(missing_ok=True)
-        desired = response.get("desired_release")
-        if desired and (
-            str(desired.get("version")) != worker_version()
-            or str(desired.get("compute_runtime")) != installed_compute_runtime()
-        ):
-            self._desired_release = desired
-            self._draining_for_update = True
-            self._state.set_paused(True, "draining for requested update")
+            if report.get("update_state") == "succeeded":
+                self._state.note(f"updated to version {worker_version()}")
 
-    def _stage_requested_update(self) -> None:
-        if not self._desired_release or self.identity is None or self.identity.worker_id is None:
+        # One at a time, and not again straight after a failure.
+        if self._update_release or now < self._update_not_before:
             return
-        from marp_inference_worker.installation.updater import UpdateInstaller
+        release = self._release_to_install(response)
+        if release:
+            self._start_preparing(release)
+
+    # _check_in()
+    # Tells MARP which version this is and how an update is going.
+    # Inputs: the update state and a message, either of which may be None.
+    # Output: MARP's answer, which names the releases it has.
+    def _check_in(self, update_state: str | None = None, update_message: str | None = None) -> dict[str, Any]:
 
         system, architecture = current_platform()
-        self._client.check_in(
-            self.identity.worker_id,
-            worker_version(),
-            system,
-            architecture,
-            installed_compute_runtime(),
-            update_state="updating",
-        )
-        try:
-            installer = UpdateInstaller(self._state_dir)
-            installer.stage(self._desired_release)
-        except Exception as error:
-            self._client.check_in(
-                self.identity.worker_id,
-                worker_version(),
-                system,
-                architecture,
-                installed_compute_runtime(),
-                update_state="failed",
-                update_message=f"{type(error).__name__}: {error}",
-            )
-            self._state.note_error(f"update failed: {type(error).__name__}: {error}")
-            self._draining_for_update = False
-            self._desired_release = None
-            if self._state.operator_action() == "running":
-                self._state.set_paused(False)
-            return
+        return self._client.check_in(
+            self.identity.worker_id, worker_version(), system, architecture, installed_compute_runtime(),
+            update_state=update_state, update_message=update_message,
+        ) or {}
 
-        # The stable launcher owns switching versions and rollback. Exit 75 is
-        # its explicit instruction to consume pending-update.json.
-        os._exit(75)
+    # _release_to_install()
+    # Which release this worker should move to, if any.
+    # Inputs: MARP's answer to a check-in.
+    # Output: the release, or None when this version is the right one.
+    def _release_to_install(self, response: dict[str, Any]) -> dict[str, Any] | None:
+
+        from marp_inference_worker.installation.updater import is_newer
+
+        # Only an installed worker can update: a checkout is updated with git.
+        if not os.environ.get("MARP_WORKER_INSTALL_ROOT"):
+            return None
+
+        # Named by an operator, who may want an older one, or one that failed before.
+        desired = response.get("desired_release")
+        if desired and str(desired.get("version")) != worker_version():
+            return desired
+
+        latest = response.get("latest_release")
+        if latest and is_newer(str(latest.get("version")), worker_version()):
+            if str(latest.get("version")) not in self._refused_versions():
+                return latest
+        return None
+
+    # _refused_versions()
+    # The versions that were tried on this computer and did not start.
+    # Inputs: none. Output: a set of versions.
+    def _refused_versions(self) -> set[str]:
+
+        try:
+            return set(json.loads((self._state_dir / "refused-updates.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    # _refuse_release()
+    # Remembers that a version did not start here, so it is not tried over and over.
+    # Inputs: the version folder's name, `<version>-<runtime>`.
+    # Output: none. The next release is a different version, and is tried.
+    def _refuse_release(self, release_key: str) -> None:
+
+        refused = sorted(self._refused_versions() | {release_key.rsplit("-", 1)[0]})
+        (self._state_dir / "refused-updates.json").write_text(json.dumps(refused), encoding="utf-8")
+
+    # _start_preparing()
+    # Builds a release beside this one, on a thread of its own.
+    # Inputs: the release MARP described.
+    # Output: none.
+    # The jobs carry on: a new PyTorch can take hours to arrive on a slow connection, and
+    # stopping work for that would cost more than the update is worth.
+    def _start_preparing(self, release: dict[str, Any]) -> None:
+
+        from marp_inference_worker.installation.updater import UpdateInstaller
+
+        version = str(release.get("version"))
+        self._update_release = release
+        self._update_built = None
+        self._update_error = None
+        self._state.set_update("preparing", version)
+        self._state.note(f"getting version {version} ready; jobs carry on meanwhile")
+
+        def prepare() -> None:
+
+            try:
+                self._update_built = UpdateInstaller(self._state_dir).prepare(release)
+            except Exception as error:
+                self._update_error = f"{type(error).__name__}: {error}"
+
+        threading.Thread(target=prepare, name="prepare-update", daemon=True).start()
+
+    # _service_update()
+    # Moves an update along: waits for the build, then for the jobs, then switches.
+    # Inputs: none.
+    # Output: True when this process is about to end so the new version can start.
+    # Use this once per loop pass.
+    def _service_update(self) -> bool:
+
+        if not self._update_release:
+            return False
+        version = str(self._update_release.get("version"))
+
+        if self._update_error:
+            message, self._update_error, self._update_release = self._update_error, None, None
+            self._update_not_before = time.monotonic() + _UPDATE_RETRY_S
+            self._state.set_update(None, None)
+            self._state.note_error(f"could not get version {version} ready: {message}")
+            self._check_in("failed", message)
+            return False
+
+        if not self._update_built:
+            return False
+
+        # Ready. Take nothing new, and let what is running finish.
+        if not self._draining_for_update:
+            self._draining_for_update = True
+            self._state.set_update("waiting", version)
+            self._state.note(f"version {version} is ready; switching to it when the running jobs are done")
+        if self._jobs_by_slot or self._preparing or self._deferred:
+            return False
+
+        from marp_inference_worker.installation.updater import UpdateInstaller
+
+        self._state.set_update("switching", version)
+        UpdateInstaller(self._state_dir).request_switch(self._update_built)
+        return True
 
     # _poll_once()
     # Long-polls for one job and starts it if one was offered.
@@ -1369,6 +1578,12 @@ class JobRunner:
         )
         self._jobs_by_slot[slot_index] = job
 
+        # What the volunteer wants to see, where the job looks for it from now on (#83).
+        try:
+            write_screen(Path(job.workspace), screen_mode, self._state.screen_asked())
+        except OSError as error:
+            self._state.note(f"could not tell job {envelope.attempt_id} the screen mode: {error}")
+
         # The last moment MARP accepted this attempt's heartbeat; the lease is
         # judged lost from it (#73). The lease began just now.
         job.heartbeat_accepted_at = time.monotonic()
@@ -1393,6 +1608,7 @@ class JobRunner:
             name=f"live-{job.attempt_id}",
         )
         self._state.set_jobs(self._describe_jobs())
+        LOG.info("attempt %s started: %s", job.attempt_id, _what_it_is(spec))
 
     # _prepare_job_params()
     # Resolves everything the engine needs that only the worker can supply.
@@ -1422,12 +1638,10 @@ class JobRunner:
         # Tell the engine which slot it is pinned to, so device resolution can
         # map it to a GPU (R6).
         params["slot_index"] = slot_index
-        # The number of windows there will actually be, not the ceiling this
-        # machine might grow to. Tiling by the ceiling gave a single running
-        # job a quarter of a screen while the other three quarters sat empty,
-        # because the layout was answering "how many could there be" when the
-        # question is "how many are there".
-        params["slot_count"] = max(1, self._effective_slots)
+        # The windows' layout, which is not the number of jobs running now: a window
+        # already on screen must not move because another job started (#89). Nor is it
+        # the ceiling, which gave one job a quarter of an otherwise empty screen.
+        params["slot_count"] = self._window_places()
         params["_job_id"] = envelope.job_id
 
         # And the attempt, so a watch window can tell which of several running
@@ -1533,8 +1747,8 @@ class JobRunner:
     # Closes every open live window the moment the screen mode turns to off.
     # Inputs: none; reads the worker's screen mode.
     # Output: none.
-    # A job reads the mode once, when it starts, so Background used to leave each
-    # window on screen until its job ended (marp-inference-worker#100).
+    # A job closes its own window when it is told (#83). This is for one whose job is
+    # not looking just then, while it loads a model, say (marp-inference-worker#100).
     def _close_windows_on_background(self) -> None:
 
         mode = self._state.screen_mode()
@@ -1735,8 +1949,9 @@ class JobRunner:
         # Not paused: make sure nothing is left suspended. Releasing is cheap
         # and idempotent, and doing it unconditionally is what makes a missed
         # resume impossible rather than unlikely.
+        # Copies, because the owner coming back calls this from its own thread.
         if paused_for is None:
-            for job in self._jobs_by_slot.values():
+            for job in list(self._jobs_by_slot.values()):
                 job.release_pause()
             return
 
@@ -1756,7 +1971,7 @@ class JobRunner:
         # my GPU now" already yields; a pause they merely walked away from must
         # not be treated more harshly than the button they pressed on purpose.
         if paused_for >= _PAUSE_RELEASE_S:
-            for job in self._jobs_by_slot.values():
+            for job in list(self._jobs_by_slot.values()):
                 if not job.stop_requested:
                     self._state.note(
                         f"paused for {int(paused_for)}s; releasing {job.attempt_id} "
@@ -1768,7 +1983,7 @@ class JobRunner:
                     job.request_yield()
             return
 
-        for job in self._jobs_by_slot.values():
+        for job in list(self._jobs_by_slot.values()):
             # A job already asked to stop is left to finish doing it. Pausing it
             # now would block the unwind and lose the partial results.
             if not job.stop_requested:
@@ -1789,7 +2004,7 @@ class JobRunner:
 
             message = str(event.get("message") or "").strip()
             if message:
-                self._state.note(message)
+                self._state.note(message, warning=True)
 
     # _finish_job()
     # Reports one finished job's outcome and frees its slot.
@@ -1965,6 +2180,15 @@ class JobRunner:
                 "failure_reason": _failure_reason(outcome, payload),
                 "completed_through_frame": completed_through_frame,
             })
+
+        # The log's line for it. The whole reason is on the attempt in MARP; this is for
+        # whoever is reading this computer's log to see what it was doing, and when.
+        why = _failure_reason(outcome, payload)
+        LOG.log(
+            logging.ERROR if outcome == "failed" else logging.INFO,
+            "attempt %s %s%s%s", job.attempt_id, outcome, f": {why}" if why else "",
+            "" if reported else " (MARP has not taken the result yet)",
+        )
 
         # Bank this job's tracks before its row goes: the running total is
         # finished jobs plus live ones, and a job that vanished without being
@@ -2246,7 +2470,7 @@ class JobRunner:
         return [
             {
                 "attempt_id": job.attempt_id,
-                "job_id": job.spec.get("_job_id"),
+                "job_id": (job.spec.get("params") or {}).get("_job_id"),
                 "slot_index": job.slot_index,
                 "engine": job.spec.get("engine"),
                 "range": job.spec.get("range"),

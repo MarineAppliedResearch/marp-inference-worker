@@ -21,6 +21,9 @@ import subprocess
 # sys says whether this machine has a PowerShell to run.
 import sys
 
+# time waits for a worker that setup starts and does not wait for.
+import time
+
 # venv makes the stand-in runtime the launcher starts.
 import venv
 
@@ -371,3 +374,159 @@ Write-Host "using $ManagedPython"
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert f"using {root}\\{names[1]}\\python.exe" in completed.stdout
     assert ("asked MARP for cpython-3.12" in completed.stdout) is not installed
+
+
+# _setup()
+# Runs the shipped setup script on a stand-in install, as the installer does.
+# Inputs: the payload and install folders, and any further arguments.
+# Output: the finished process.
+def _setup(payload: Path, install: Path, *arguments: str) -> subprocess.CompletedProcess:
+
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    # No NVIDIA tools on the path, so this computer's own card does not choose the runtime.
+    environment = {**os.environ, "PATH": f"{system / 'WindowsPowerShell/v1.0'}"}
+    return subprocess.run(
+        [str(system / "WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(_BOOTSTRAP), "-PayloadRoot", str(payload), "-InstallRoot", str(install), *arguments],
+        capture_output=True, text=True, errors="replace", timeout=120, env=environment,
+    )
+
+
+# _installed_worker()
+# Makes a computer that already has a worker, as far as setup can tell.
+# Inputs: a working folder and the version installed. Output: the install folder.
+#
+# Its launcher writes down which version and server it was started for, and starts nothing.
+def _installed_worker(folder: Path, release: str) -> Path:
+
+    install = folder / "Worker"
+    (install / "versions" / release).mkdir(parents=True)
+    (install / "versions" / release / "manifest.json").write_text("{}", encoding="utf-8")
+    (install / "state").mkdir()
+    (install / "active.json").write_text(json.dumps({"release": release}), encoding="utf-8")
+    (install / "config.json").write_text(json.dumps({"coordinator_url": "https://old.invalid"}), encoding="utf-8")
+    (install / "state" / "worker-identity.json").write_text("old", encoding="utf-8")
+    (install / "launcher.ps1").write_text(
+        "param([string]$Screen)\n"
+        "$Active = (Get-Content \"$PSScriptRoot\\active.json\" -Raw | ConvertFrom-Json).release\n"
+        "$Server = (Get-Content \"$PSScriptRoot\\config.json\" -Raw | ConvertFrom-Json).coordinator_url\n"
+        "Set-Content \"$PSScriptRoot\\started.tmp\" \"$Active $Server\"\n"
+        "Move-Item \"$PSScriptRoot\\started.tmp\" \"$PSScriptRoot\\started.txt\"\n",
+        encoding="utf-8")
+    return install
+
+
+# _started()
+# What the stand-in launcher was started for. Inputs: the install folder.
+# Output: "version server"; it fails when nothing started within half a minute.
+def _started(install: Path) -> str:
+
+    deadline = time.monotonic() + 30
+    while not (install / "started.txt").is_file():
+        assert time.monotonic() < deadline, "the worker was not started again"
+        time.sleep(0.2)
+    return (install / "started.txt").read_text(encoding="utf-8-sig").strip()
+
+
+# test_a_setup_that_fails_gives_the_old_worker_back()
+# Verifies a setup that stops partway leaves the old version whole, and going back starts it.
+# Inputs: tmp_path, and the version already installed: an older one, or the same one again.
+# Output: pytest pass/fail result.
+#
+# The payload has no uv lock, so the real script stops at stage 3, after it has stopped the
+# worker. Installing the same version again used to delete the only copy first.
+@pytest.mark.skipif(sys.platform != "win32", reason="setup is Windows PowerShell")
+@pytest.mark.parametrize("installed, built", [("0.0.1-cpu", "0.0.2-cpu"), ("0.0.2-cpu", "0.0.2-cpu-again")])
+def test_a_setup_that_fails_gives_the_old_worker_back(tmp_path, installed, built) -> None:
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "runtime-variants.json").write_bytes((_SCRIPT.parent / "runtime-variants.json").read_bytes())
+    (payload / "bootstrap-manifest.json").write_text(json.dumps({"version": "0.0.2"}), encoding="utf-8")
+    (payload / "vcredist-windows-x64.lock.json").write_text(json.dumps({"file_version": "0.0"}), encoding="utf-8")
+
+    # A program running from the install folder, which is how setup knows the worker, and an
+    # update that was waiting its turn.
+    install = _installed_worker(tmp_path, installed)
+    ping = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
+    program = install / "versions" / installed / "marp-worker.exe"
+    program.write_bytes(ping.read_bytes())
+    worker = subprocess.Popen([str(program), "-n", "300", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    (install / "state" / "pending-update.json").write_text("{}", encoding="utf-8")
+
+    try:
+        failed = _setup(payload, install, "-CoordinatorUrl", "https://new.invalid")
+        assert failed.returncode == 1, failed.stdout + failed.stderr
+        assert "uv-windows-x64.lock.json" in failed.stderr
+        assert worker.wait(timeout=10) is not None
+    finally:
+        worker.kill()
+    assert (install / "versions" / built).is_dir()
+    assert (install / "versions" / installed / "manifest.json").is_file()
+    assert not (install / "state" / "pending-update.json").exists()
+
+    back = _setup(payload, install, "-GoBack")
+    assert back.returncode == 0, back.stdout + back.stderr
+    assert _started(install) == f"{installed} https://old.invalid"
+
+    # The log still says why setup failed.
+    log = (install / "setup.log").read_text(encoding="utf-8-sig")
+    assert "uv-windows-x64.lock.json" in log and f"Going back to version {installed}" in log
+
+
+# test_going_back_undoes_a_switch()
+# Verifies a setup that failed after its switch is undone: version, server and identity.
+# Inputs: tmp_path, and whether the old version is still there. Output: pytest result.
+#
+# The new worker removes the old version once it answers. When it has, the new one is the
+# only worker this computer has, and is what must run.
+@pytest.mark.skipif(sys.platform != "win32", reason="setup is Windows PowerShell")
+@pytest.mark.parametrize("old_is_there", [True, False])
+def test_going_back_undoes_a_switch(tmp_path, old_is_there) -> None:
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    install = _installed_worker(tmp_path, "0.0.1-cpu")
+    state = install / "state"
+
+    # What setup had kept, and then what it had changed.
+    before = state / "before-setup"
+    before.mkdir()
+    for kept in (install / "active.json", install / "config.json", install / "launcher.ps1", state / "worker-identity.json"):
+        (before / kept.name).write_bytes(kept.read_bytes())
+    (install / "active.json").write_text(json.dumps({"release": "0.0.2-cpu"}), encoding="utf-8")
+    (install / "config.json").write_text(json.dumps({"coordinator_url": "https://new.invalid"}), encoding="utf-8")
+    (state / "worker-identity.json").write_text("new", encoding="utf-8")
+    (state / "activated-server.txt").write_text("https://new.invalid", encoding="utf-8")
+    if not old_is_there:
+        (install / "versions" / "0.0.1-cpu" / "manifest.json").unlink()
+
+    back = _setup(payload, install, "-GoBack")
+
+    assert back.returncode == 0, back.stdout + back.stderr
+    assert _started(install) == ("0.0.1-cpu https://old.invalid" if old_is_there else "0.0.2-cpu https://new.invalid")
+    assert (state / "worker-identity.json").read_text(encoding="utf-8") == ("old" if old_is_there else "new")
+    # The old worker had no such file, so it must not find the new server's.
+    assert (state / "activated-server.txt").exists() is not old_is_there
+    assert not before.exists()
+
+
+# test_there_is_nothing_to_go_back_to_on_a_new_computer()
+# Verifies a first install that fails starts nothing and says so with its exit code.
+# Inputs: tmp_path. Output: pytest pass/fail result.
+@pytest.mark.skipif(sys.platform != "win32", reason="setup is Windows PowerShell")
+def test_there_is_nothing_to_go_back_to_on_a_new_computer(tmp_path) -> None:
+
+    back = _setup(tmp_path, tmp_path / "Worker", "-GoBack")
+
+    assert back.returncode == 3, back.stdout + back.stderr
+
+
+# test_the_installer_goes_back_before_it_shows_the_failure()
+# Verifies the installer runs -GoBack ahead of the message box, which waits for a click.
+# Inputs: none. Output: pytest pass/fail result.
+def test_the_installer_goes_back_before_it_shows_the_failure() -> None:
+
+    failed = _SCRIPT.read_text(encoding="utf-8").split("if ResultCode <> 0 then", 1)[1]
+
+    assert failed.index("-GoBack") < failed.index("MsgBox(") < failed.index("RaiseException(")

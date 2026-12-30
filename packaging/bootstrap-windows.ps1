@@ -392,45 +392,51 @@ $Uv = Join-Path $UvRoot 'uv.exe'
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $InstallRoot 'python'
 $env:UV_CACHE_DIR = Join-Path $StateRoot 'uv-cache'
 Write-Stage 4 'Installing Python...'
+
+# Get-ManagedPython()
+# Finds the newest Python 3.12 this install has.
+# Inputs: none. Output: the path of its python.exe, or $null when there is none.
+#
+# Sorted by patch NUMBER rather than by name: as text, 3.12.9 comes after 3.12.14. Collected
+# and then indexed, because ending the pipeline with `Select-Object -First 1` puts
+# `PS>TerminatingError(): "The pipeline has been stopped."` in the log of an install that is
+# working fine, and a volunteer saw it.
+function Get-ManagedPython {
+    $Found = @(
+        Get-ChildItem -LiteralPath $env:UV_PYTHON_INSTALL_DIR -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^cpython-3\.12\.(\d+)-windows-x86_64-none$' } |
+            ForEach-Object {
+                [PSCustomObject]@{
+                    Patch = [int]$Matches[1]
+                    Path  = Join-Path $_.FullName 'python.exe'
+                }
+            } |
+            Where-Object { Test-Path -LiteralPath $_.Path } |
+            Sort-Object Patch -Descending
+    )
+    if ($Found.Count) { $Found[0].Path } else { $null }
+}
+
+# Whether there is a Python afterwards is what counts, never uv's exit code: with one already
+# installed it can fail to make a shortcut to it (os error 448) and say so with a failure.
 $PreviousErrorPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 & $Uv python install 3.12 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+$ErrorActionPreference = $PreviousErrorPreference
+$ManagedPython = Get-ManagedPython
+if (-not $ManagedPython) {
     Write-Host 'Python could not be fetched from its own site; asking MARP for it.'
     $PythonFile = @((Read-Payload 'downloads.json').files | Where-Object { $_.kind -eq 'python' -and $_.for -contains 'windows' })[0]
     # Laid out as the site is, because uv looks for it at the same place beneath the mirror.
     $Mirror = Join-Path $DownloadRoot 'python-mirror'
-    $ErrorActionPreference = $PreviousErrorPreference
     Get-FromMarp $PythonFile (Join-Path $Mirror "$(($PythonFile.url -split '/')[-2])\$($PythonFile.name)")
     $ErrorActionPreference = 'Continue'
     & $Uv python install 3.12 --mirror ([uri]$Mirror).AbsoluteUri 2>$null | Out-Null
+    $ErrorActionPreference = $PreviousErrorPreference
     Remove-Item -LiteralPath $Mirror -Recurse -Force
+    $ManagedPython = Get-ManagedPython
 }
-$ErrorActionPreference = $PreviousErrorPreference
-# Pick the newest managed 3.12, sorting by patch NUMBER rather than by name.
-#
-# Two problems lived in one pipeline here. `Sort-Object Name -Descending` is a
-# STRING sort, so it ranks cpython-3.12.9 above cpython-3.12.14 and would build
-# the runtime on the older interpreter whenever a machine had both. And ending
-# the pipeline with `Select-Object -First 1` stops the upstream stages early,
-# which PowerShell records in the transcript as
-# `PS>TerminatingError(): "The pipeline has been stopped."` -- a volunteer saw
-# that under "Installing Python..." on a install that was working fine.
-# Collecting into an array and indexing avoids both.
-$PythonCandidates = @(
-    Get-ChildItem -LiteralPath $env:UV_PYTHON_INSTALL_DIR -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^cpython-3\.12\.(\d+)-windows-x86_64-none$' } |
-        ForEach-Object {
-            [PSCustomObject]@{
-                Patch = [int]$Matches[1]
-                Path  = Join-Path $_.FullName 'python.exe'
-            }
-        } |
-        Where-Object { Test-Path -LiteralPath $_.Path } |
-        Sort-Object Patch -Descending
-)
-if ($PythonCandidates.Count -eq 0) { throw 'Python 3.12 installation failed.' }
-$ManagedPython = $PythonCandidates[0].Path
+if (-not $ManagedPython) { throw 'Python 3.12 installation failed.' }
 $Runtime = Join-Path $VersionRoot 'runtime'
 & $ManagedPython -m venv --without-pip $Runtime
 if ($LASTEXITCODE -ne 0) { throw 'Worker runtime creation failed.' }

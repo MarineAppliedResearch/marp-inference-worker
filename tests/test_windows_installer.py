@@ -321,3 +321,53 @@ def test_an_installed_worker_shows_its_own_watch_page(tmp_path) -> None:
 
     assert record.is_file(), completed.stderr
     assert record.read_text() == "its own"
+
+
+# test_setup_uses_the_python_that_is_there()
+# Verifies MARP is asked for Python only when there is none, whatever uv says.
+# Inputs: tmp_path, and whether this install has a Python already.
+# Output: pytest pass/fail result.
+#
+# uv can fail to make a shortcut to a Python it has already installed, and says so with a
+# failing exit code. Setup took that for a missing Python, asked MARP, and stopped, which
+# left a computer that had been working with its worker switched off. The real step runs
+# here, with a uv that always fails and a MARP that hands over a Python when asked.
+@pytest.mark.skipif(sys.platform != "win32", reason="setup is Windows PowerShell")
+@pytest.mark.parametrize("installed", [True, False])
+def test_setup_uses_the_python_that_is_there(tmp_path, installed) -> None:
+
+    script = _BOOTSTRAP.read_text(encoding="utf-8-sig")
+    step = script[script.index("Write-Stage 4 "):script.index("$Runtime = Join-Path $VersionRoot")]
+
+    # Two versions, because the newer one sorts first as text and must still be chosen by number.
+    root = tmp_path / "python"
+    names = [f"cpython-3.12.{patch}-windows-x86_64-none" for patch in (9, 14)]
+    for name in names if installed else []:
+        (root / name).mkdir(parents=True)
+        (root / name / "python.exe").write_bytes(b"")
+    (tmp_path / "uv.cmd").write_text("@echo error: Failed to create the link 1>&2\n@exit /b 2\n", encoding="ascii")
+
+    harness = tmp_path / "step.ps1"
+    harness.write_text(f"""
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$env:UV_PYTHON_INSTALL_DIR = '{root}'
+$DownloadRoot = '{tmp_path}\\downloads'
+$Uv = '{tmp_path}\\uv.cmd'
+function Write-Stage($Number, $Message) {{}}
+function Read-Payload($Name) {{ Get-Content -LiteralPath '{_SCRIPT.parent}\\$Name'.Replace('$Name', $Name) -Raw | ConvertFrom-Json }}
+function Get-FromMarp($Lock, $Destination) {{
+    Write-Host "asked MARP for $($Lock.name)"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination), '{root}\\{names[1]}' | Out-Null
+    Set-Content -LiteralPath '{root}\\{names[1]}\\python.exe' -Value ''
+}}
+{step}
+Write-Host "using $ManagedPython"
+""", encoding="utf-8-sig")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    completed = subprocess.run([str(powershell), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                               capture_output=True, text=True, timeout=60)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert f"using {root}\\{names[1]}\\python.exe" in completed.stdout
+    assert ("asked MARP for cpython-3.12" in completed.stdout) is not installed

@@ -52,7 +52,12 @@ It runs on the computers MARE owns and on computers volunteers lend.
 - **Shows the work** in a window: the video, what was found, and the job, project, dive and
   line it belongs to.
 - **Leaves the owner in charge.** A tray icon pauses the work, hides the window, or gives
-  the graphics card back at once.
+  the graphics card back at once. On Windows it can also be told to work only while nobody is
+  using the computer, or only between set hours.
+- **Keeps itself up to date** on Windows. A new version is prepared while the work goes on,
+  started between jobs, and undone if it does not start. The version before is then removed.
+- **Keeps a log**, and sends it to MARP so that a problem on a computer far away can be
+  looked into. "Show the log" in the tray menu opens the folder.
 
 Every call goes out from the worker to the server. Nothing connects in to it, and its own
 control page answers only on the computer it runs on.
@@ -96,6 +101,17 @@ While it runs, `/docs` on its local address describes the control page's routes,
 
 `packaging/build-windows.ps1` builds the Windows installer and `packaging/build-linux.sh`
 the Linux one. Each script's own header lists what it needs.
+
+## Releasing a version to installed workers
+
+1. Raise `version` in `pyproject.toml` and merge it.
+2. Push a tag with that version, `v0.1.40` say. GitHub builds the update package and
+   publishes it as a release (`.github/workflows/release.yml`).
+3. Approve it in MARP, in the MARP_API repository:
+   `node scripts/approve-worker-release.js 0.1.40`
+
+Every Windows worker takes it within a minute or so of its running jobs ending. Linux workers
+are updated by running a newer installer.
 
 ## Finding your way around
 

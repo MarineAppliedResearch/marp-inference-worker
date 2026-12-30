@@ -18,6 +18,7 @@ from pathlib import Path
 # UUID creates unique model IDs so cache tests do not reuse prior artifacts.
 from uuid import uuid4
 import hashlib
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -94,7 +95,7 @@ def test_artifact_cache_path_uses_cache_root_key_and_filename() -> None:
     artifact_path = model_cache.get_artifact_cache_path(model_spec)
 
     # Confirm the path points into the expected cache location.
-    assert str(artifact_path).endswith("models\\cache\\demo_yolo\\demo_yolo.pt")
+    assert artifact_path.parts[-4:] == ("models", "cache", "demo_yolo", "demo_yolo.pt")
 
 
 # test_is_remote_url_detects_http_urls()
@@ -200,3 +201,62 @@ def test_authenticated_download_is_verified_then_reused(tmp_path: Path, monkeypa
     assert first["cache_action"] == "downloaded"
     assert second["cache_action"] == "cached"
     assert Path(second["artifact_path"]).read_bytes() == payload
+
+
+# test_a_second_version_finds_the_model_the_first_one_cached()
+# Verifies #86: the cache belongs to the worker, not to the version that is running.
+# Inputs: monkeypatch and tmp_path. Output: pytest pass/fail result.
+# Each version runs from its own folder, which is what the old relative path followed.
+def test_a_second_version_finds_the_model_the_first_one_cached(monkeypatch, tmp_path) -> None:
+
+    source = tmp_path / "model.pt"
+    source.write_bytes(b"weights")
+    spec = ModelSpec(
+        model_id="243", engine="ultralytics", model_arch="yolo11", task="detect",
+        artifact={"url": str(source), "format": "pt", "sha256": hashlib.sha256(b"weights").hexdigest()},
+    )
+    monkeypatch.setenv("MARP_WORKER_STATE_DIR", str(tmp_path / "state"))
+
+    actions = []
+    for version in ("0.1.39", "0.1.40"):
+        folder = tmp_path / "versions" / version
+        folder.mkdir(parents=True)
+        monkeypatch.chdir(folder)
+        actions.append(model_cache.ensure_artifact_cached(spec)["cache_action"])
+
+    assert actions == ["copied", "cached"]
+    assert not (tmp_path / "versions" / "0.1.40" / "models").exists()
+
+
+# test_models_left_inside_old_versions_are_moved_or_removed()
+# Verifies the copies earlier versions kept are reclaimed.
+# Inputs: monkeypatch and tmp_path. Output: pytest pass/fail result.
+def test_models_left_inside_old_versions_are_moved_or_removed(monkeypatch, tmp_path) -> None:
+
+    monkeypatch.setenv("MARP_WORKER_STATE_DIR", str(tmp_path / "state"))
+    for version, model in (("0.1.4", "a"), ("0.1.5", "a"), ("0.1.5", "b")):
+        folder = tmp_path / "versions" / version / "runtime" / "Scripts" / "models" / "cache" / model
+        folder.mkdir(parents=True)
+        (folder / "model.pt").write_bytes(b"weights")
+
+    assert model_cache.adopt_version_caches(tmp_path / "versions") == 2
+    assert sorted(p.name for p in (tmp_path / "state" / "models").iterdir()) == ["a", "b"]
+    assert not list((tmp_path / "versions").glob("*/runtime/Scripts/models/cache/*"))
+
+
+# test_the_models_used_longest_ago_go_first_when_the_cache_is_full()
+# Verifies the cache stays within its limit and keeps the model just asked for.
+# Inputs: monkeypatch and tmp_path. Output: pytest pass/fail result.
+def test_the_models_used_longest_ago_go_first_when_the_cache_is_full(monkeypatch, tmp_path) -> None:
+
+    monkeypatch.setenv("MARP_WORKER_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(model_cache, "_CACHE_LIMIT_BYTES", 250)
+    for age, model in enumerate(("oldest", "older", "newest")):
+        folder = tmp_path / "models" / model
+        folder.mkdir(parents=True)
+        (folder / "model.pt").write_bytes(b"x" * 100)
+        os.utime(folder / "model.pt", (1000 + age, 1000 + age))
+
+    assert model_cache.trim_cache(keep="oldest") == 1
+    assert sorted(p.name for p in (tmp_path / "models").iterdir()) == ["newest", "oldest"]
+    assert model_cache.cache_report() == {"bytes": 200, "models": 2}

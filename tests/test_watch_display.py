@@ -432,16 +432,15 @@ def test_a_frame_the_window_cannot_take_is_never_encoded() -> None:
     assert encoded == []
 
 
-# test_a_window_re_tiles_when_the_worker_takes_another_job()
-# Verifies the layout follower reacts to the count changing.
+# test_three_windows_share_two_screens_without_overlapping()
+# Verifies the layout for more windows than screens (#89).
 # Inputs: pytest monkeypatch.
 # Output: pytest pass/fail result.
 #
-# A window is tiled for the number of windows there were when it opened. The
-# worker decides how many jobs to run from measured throughput, so that number
-# changes while jobs are running -- and the windows already up kept their old
-# layout, so a third window landed on top of one of the first two.
-def test_a_window_re_tiles_when_the_worker_takes_another_job(monkeypatch) -> None:
+# The first screen is split for two of them and the third has the second screen to
+# itself. How many places there are is the runner's to say, and it does not change
+# as jobs start and end.
+def test_three_windows_share_two_screens_without_overlapping(monkeypatch) -> None:
     from marp_inference_worker.watch import display as display_module
 
     primary = (0, 0, 1920, 1080)
@@ -450,15 +449,14 @@ def test_a_window_re_tiles_when_the_worker_takes_another_job(monkeypatch) -> Non
     monkeypatch.setattr(display_module, "_monitors", lambda: [primary, second])
     monkeypatch.delenv("MARP_WATCH_WINDOW_POSITION", raising=False)
 
-    # Slot 0 opened when there was one window: the whole first screen.
+    # One window has the whole first screen.
     assert display_module._tile(0, 1) == primary
 
-    # A second job starts. Slot 0 keeps a whole screen, slot 1 takes the other.
+    # Two have a screen each.
     assert display_module._tile(0, 2) == primary
     assert display_module._tile(1, 2) == second
 
-    # A third starts, and this is the case that was broken: slot 0 must give up
-    # half its screen rather than stay full-width with the newcomer on top.
+    # Three: the first screen in halves, and the second whole.
     assert display_module._tile(0, 3) == (0, 0, 960, 1080)
     assert display_module._tile(1, 3) == (960, 0, 960, 1080)
     assert display_module._tile(2, 3) == second

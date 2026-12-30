@@ -67,6 +67,11 @@ class WorkerState:
         self._pause_reason: str | None = None
         self._screen_mode = "off"
 
+        # How many times a screen mode has been chosen, and who to tell when one is
+        # (#83). Counted, so choosing Foreground again brings back a closed window.
+        self._screen_asked = 0
+        self._on_screen_change: Any = None
+
         # Whether the job in flight is suspended, which is narrower than being
         # paused. `finish` and `stop` also pause the worker and must NOT
         # suspend: `finish` means let the running job complete.
@@ -246,6 +251,28 @@ class WorkerState:
             raise ValueError(f"unknown screen mode: {mode}")
         with self._lock:
             self._screen_mode = mode
+            self._screen_asked += 1
+            tell = self._on_screen_change
+
+        # Outside the lock: whoever is told may read this object.
+        if tell is not None:
+            tell()
+
+    # on_screen_change()
+    # Names the function to call each time a screen mode is chosen.
+    # Inputs: a function taking nothing. Output: none.
+    def on_screen_change(self, tell: Any) -> None:
+
+        with self._lock:
+            self._on_screen_change = tell
+
+    # screen_asked()
+    # How many times a screen mode has been chosen since the worker started.
+    # Inputs: none. Output: the count.
+    def screen_asked(self) -> int:
+
+        with self._lock:
+            return self._screen_asked
 
     def screen_mode(self) -> str:
         with self._lock:

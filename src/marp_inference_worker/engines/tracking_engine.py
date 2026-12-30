@@ -456,7 +456,6 @@ class TrackingEngine(BaseEngine):
         # job's own `watch` flag would put the veto back where it does not
         # belong -- with whoever queued the work rather than with the volunteer.
         screen_mode = str(params.get("_watch_screen_mode", "off"))
-        wants_watch = screen_mode in {"window", "fullscreen"}
 
         # Open the video and read its geometry once.
         ctx.report_progress(0, expected_frames, "frames", phase="opening_video")
@@ -532,13 +531,17 @@ class TrackingEngine(BaseEngine):
             f"classes={loaded_names}",
             level="info",
         )
-        if wants_watch:
-            from marp_inference_worker.watch import WatchDisplay
+        from marp_inference_worker.watch import WatchDisplay
+        from marp_inference_worker.watch.switch import LiveWatch
 
-            model_names = yolo_model.names
-            species_names = [str(model_names[key]) for key in sorted(model_names)]
-            watch = WatchDisplay(
-                screen_mode=screen_mode,
+        model_names = yolo_model.names
+        species_names = [str(model_names[key]) for key in sorted(model_names)]
+
+        # Opens this job's window. Called when the job starts in a display mode, and
+        # again whenever the volunteer chooses one while it runs (#83).
+        def open_window(mode: str):
+            window = WatchDisplay(
+                screen_mode=mode,
                 workspace=ctx.checkpoint_dir.parent,
                 warn=lambda message: ctx.log(message, level="warning"),
                 job_id=str(params.get("_job_id") or "") or None,
@@ -566,8 +569,9 @@ class TrackingEngine(BaseEngine):
                     if params.get("watch_profile_root") else None
                 ),
             )
-            if not watch.start():
-                watch = None
+            return window if window.start() else None
+
+        watch = LiveWatch(ctx.checkpoint_dir.parent, screen_mode, open_window)
         tracker, tracker_args = create_tracker(params)
         accumulator = TrackAccumulator(track_buffer=tracker_args.as_dict["track_buffer"])
 
@@ -671,15 +675,14 @@ class TrackingEngine(BaseEngine):
 
                     track_ids_seen.update(track["track_id"] for track in live_tracks)
 
-                    if watch is not None and not watch.present(
-                        frame,
-                        frame.index,
-                        live_tracks,
-                        range_start=start_frame,
-                        range_end=end_frame,
-                    ):
-                        watch.close()
-                        watch = None
+                    if watch.showing():
+                        watch.present(
+                            frame,
+                            frame.index,
+                            live_tracks,
+                            range_start=start_frame,
+                            range_end=end_frame,
+                        )
 
                     # Close and write out any track the tracker has lost.
                     for ended in accumulator.take_aged_out(frame.index):
@@ -733,7 +736,7 @@ class TrackingEngine(BaseEngine):
                             held_frame=frame,
                             held_tracks=live_tracks,
                         ) -> None:
-                            if watch is not None:
+                            if watch.showing():
                                 watch.present(
                                     held_frame,
                                     held_frame.index,

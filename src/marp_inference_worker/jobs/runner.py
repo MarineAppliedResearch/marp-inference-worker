@@ -78,6 +78,9 @@ from marp_inference_worker.system.resource_monitor import get_gpu_telemetry, get
 # The reduction registry, reported in capabilities.
 from marp_inference_worker.reduction import keyframes as keyframe_reduction
 
+# Where a running job looks for what the volunteer wants to see (#83).
+from marp_inference_worker.watch.switch import write_screen
+
 
 # How often a lease is held by heartbeat, in seconds.
 # Cancel, pause and abandon arrive in the response, so this interval is also the
@@ -441,6 +444,9 @@ class JobRunner:
         # The screen mode the loop last acted on, so a switch to off is seen once.
         self._shown_screen_mode = screen_mode
 
+        # A mode chosen while jobs run reaches them at once, not at the next pass (#83).
+        self._state.on_screen_change(self._tell_jobs_the_screen_mode)
+
         # How many jobs this machine will run at once.
         #
         # This used to be the number of CUDA devices, which meant a single-card
@@ -471,6 +477,11 @@ class JobRunner:
         # divisor said four for a 5060 that measures one. The machine says what
         # it can do if it is allowed to run once.
         self._effective_slots = 1 if slot_count is None else self._slot_count
+
+        # How many places the job windows are laid out in (#89). The most this machine
+        # has run at once, remembered, so a window's place is the same all day.
+        self._layout_path = state_dir / "watch-layout.json"
+        self._layout_slots = self._read_layout_slots()
 
         # When a slot decision was last made. Zero so the first measurement
         # counts immediately; after that, one decision per interval so each is
@@ -533,7 +544,12 @@ class JobRunner:
             "engines": engine_registry.describe_engines(),
             "reductions": keyframe_reduction.available_reductions(),
             # The full hardware snapshot, so MARP sees the real machine.
-            "resources": {**resources, "dataset_cache": self._dataset_cache_report()},
+            "resources": {
+                **resources,
+                "dataset_cache": self._dataset_cache_report(),
+                # Beside the datasets, so a full disk is not blamed on those alone (#86).
+                "model_cache": model_cache.cache_report(),
+            },
         }
 
     # _dataset_cache_report()
@@ -856,6 +872,48 @@ class JobRunner:
         self._state.set_permitted_slots(self._effective_slots)
 
         return self._effective_slots
+
+    # _read_layout_slots()
+    # How many windows this machine was laid out for last time.
+    # Inputs: none. Output: at least 1, and never more than the machine's slots.
+    def _read_layout_slots(self) -> int:
+
+        try:
+            places = int(json.loads(self._layout_path.read_text(encoding="utf-8"))["places"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 1
+        return max(1, min(places, self._slot_count))
+
+    # _window_places()
+    # How many places the job windows are laid out in.
+    # Inputs: none. Output: at least 1.
+    # It only grows, and is remembered across restarts (#89). Windows used to follow the
+    # number of jobs running, so every one on screen moved whenever a job started or
+    # ended. While a new machine is still finding out how many it can run, a window
+    # already up keeps its place and the next job in its slot takes the new one.
+    def _window_places(self) -> int:
+
+        if self._effective_slots > self._layout_slots:
+            self._layout_slots = self._effective_slots
+            try:
+                self._layout_path.parent.mkdir(parents=True, exist_ok=True)
+                self._layout_path.write_text(json.dumps({"places": self._layout_slots}), encoding="utf-8")
+            except OSError as error:
+                self._state.note(f"could not remember the window layout: {error}")
+        return self._layout_slots
+
+    # _tell_jobs_the_screen_mode()
+    # Tells every running job what the volunteer wants to see now (#83).
+    # Inputs: none. Output: none.
+    # Called from the control page's thread, so it works on a copy of the jobs.
+    def _tell_jobs_the_screen_mode(self) -> None:
+
+        mode, asked = self._state.screen_mode(), self._state.screen_asked()
+        for job in list(self._jobs_by_slot.values()):
+            try:
+                write_screen(Path(job.workspace), mode, asked)
+            except OSError as error:
+                self._state.note(f"could not tell job {job.attempt_id} the screen mode: {error}")
 
     # _next_free_slot()
     # Returns the lowest free slot index.
@@ -1369,6 +1427,12 @@ class JobRunner:
         )
         self._jobs_by_slot[slot_index] = job
 
+        # What the volunteer wants to see, where the job looks for it from now on (#83).
+        try:
+            write_screen(Path(job.workspace), screen_mode, self._state.screen_asked())
+        except OSError as error:
+            self._state.note(f"could not tell job {envelope.attempt_id} the screen mode: {error}")
+
         # The last moment MARP accepted this attempt's heartbeat; the lease is
         # judged lost from it (#73). The lease began just now.
         job.heartbeat_accepted_at = time.monotonic()
@@ -1422,12 +1486,10 @@ class JobRunner:
         # Tell the engine which slot it is pinned to, so device resolution can
         # map it to a GPU (R6).
         params["slot_index"] = slot_index
-        # The number of windows there will actually be, not the ceiling this
-        # machine might grow to. Tiling by the ceiling gave a single running
-        # job a quarter of a screen while the other three quarters sat empty,
-        # because the layout was answering "how many could there be" when the
-        # question is "how many are there".
-        params["slot_count"] = max(1, self._effective_slots)
+        # The windows' layout, which is not the number of jobs running now: a window
+        # already on screen must not move because another job started (#89). Nor is it
+        # the ceiling, which gave one job a quarter of an otherwise empty screen.
+        params["slot_count"] = self._window_places()
         params["_job_id"] = envelope.job_id
 
         # And the attempt, so a watch window can tell which of several running
@@ -1533,8 +1595,8 @@ class JobRunner:
     # Closes every open live window the moment the screen mode turns to off.
     # Inputs: none; reads the worker's screen mode.
     # Output: none.
-    # A job reads the mode once, when it starts, so Background used to leave each
-    # window on screen until its job ended (marp-inference-worker#100).
+    # A job closes its own window when it is told (#83). This is for one whose job is
+    # not looking just then, while it loads a model, say (marp-inference-worker#100).
     def _close_windows_on_background(self) -> None:
 
         mode = self._state.screen_mode()

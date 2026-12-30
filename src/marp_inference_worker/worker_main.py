@@ -63,6 +63,12 @@ def build_runner(screen_mode: str = "window", slot_count: int | None = None):
     # State and its protected credential survive versions and restarts.
     state_dir = Path(os.environ.get(_STATE_DIR_ENV) or (Path("data") / "worker"))
 
+    # Models an earlier version cached for itself are used by this one (#86).
+    if os.environ.get("MARP_WORKER_INSTALL_ROOT"):
+        from marp_inference_worker.models.model_cache import adopt_version_caches
+
+        adopt_version_caches(Path(os.environ["MARP_WORKER_INSTALL_ROOT"]) / "versions")
+
     # One token configures the worker.
     # And one address to reach MARP at.
     coordinator_url = os.environ.get(_COORDINATOR_ENV)

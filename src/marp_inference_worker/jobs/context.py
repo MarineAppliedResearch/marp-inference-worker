@@ -18,6 +18,9 @@ import json
 # sys gives the stdout stream the events are written to.
 import sys
 
+# threading keeps two writers from running their lines together.
+import threading
+
 # time stamps events so the coordinator can order them independently of arrival.
 import time
 
@@ -108,6 +111,7 @@ class ChildJobContext:
         # Monotonically increasing event key, so the coordinator can deduplicate
         # a batch that gets resent after a network failure.
         self._next_seq = 0
+        self._writing = threading.Lock()
 
         # The last phase named in progress. Phase changes are durable log events;
         # repeated frame counters in the same phase remain heartbeat-only.
@@ -116,6 +120,10 @@ class ChildJobContext:
         # Cached stop answer plus when it was taken, to keep should_stop() cheap.
         self._stop_cached = False
         self._stop_checked_at = 0.0
+
+        # Told of each event as it is written, or None. A training job's window listens here
+        # (#83), so no engine has to know that anybody is watching.
+        self.on_event: Any = None
 
         # The workspace has to exist before an engine writes into it.
         self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -153,14 +161,25 @@ class ChildJobContext:
     # means progress appears to stall.
     def _emit(self, kind: str, fields: dict[str, Any]) -> int:
 
-        # Assign the sequence number before writing so gaps are detectable.
-        seq = self._next_seq
-        self._next_seq += 1
+        # One writer at a time: a window's thread logs too, and two lines run together are
+        # two events lost.
+        with self._writing:
 
-        # One event per line, so the parent can read without framing logic.
-        event = {"seq": seq, "kind": kind, "at": time.time(), **fields}
-        self._stream.write(json.dumps(event) + "\n")
-        self._stream.flush()
+            # Assign the sequence number before writing so gaps are detectable.
+            seq = self._next_seq
+            self._next_seq += 1
+
+            # One event per line, so the parent can read without framing logic.
+            event = {"seq": seq, "kind": kind, "at": time.time(), **fields}
+            self._stream.write(json.dumps(event) + "\n")
+            self._stream.flush()
+
+        # After the event is on its way: a window must never cost the record it shows.
+        if self.on_event is not None:
+            try:
+                self.on_event(kind, fields)
+            except Exception:
+                self.on_event = None
         return seq
 
     # log()

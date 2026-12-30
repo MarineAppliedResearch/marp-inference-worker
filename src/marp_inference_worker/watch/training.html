@@ -1,0 +1,212 @@
+<!doctype html>
+<!--
+  training.html
+  Created: 2026-12-29
+  Author: Isaac Travers
+
+  What a training job shows in its live window (#83): how far the run has got, how its
+  scores are moving, and the picture the trainer last drew of what the model finds.
+
+  Served by the display server beside live.html and fed the same way: it posts to /next and
+  is given the newest packet. Every packet is the whole picture, so a window opened or
+  reloaded half way through a run is right from its first one.
+-->
+<meta charset="utf-8">
+<title>MARP · watching training</title>
+<link rel="icon" type="image/png" href="marp-mark.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #0b0f14; color: #e6edf3; overflow: hidden;
+    font: 14px/1.4 "Segoe UI", system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  }
+  body { display: grid; grid-template-rows: auto auto 1fr auto; gap: 14px; padding: 16px 18px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; color: #fff; }
+  .soft { color: #9fb0c0; }
+  #top { display: flex; gap: 20px; align-items: baseline; justify-content: space-between; }
+  #name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .bar { height: 10px; border-radius: 5px; background: #16202b; overflow: hidden; }
+  .bar div { height: 100%; width: 0; background: #2f81f7; }
+  #batchbar { height: 4px; margin-top: 5px; }
+  #batchbar div { background: #7ee787; }
+  #said { display: flex; justify-content: space-between; gap: 16px; margin-top: 6px; }
+  /* The picture and the chart share the room, and stack when the window is narrow. */
+  #main { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; min-height: 0; }
+  #picture, #chart { min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  #picture div, #chart div { flex: 1; min-height: 0; background: #10171f; border-radius: 6px; position: relative; }
+  #sample { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; color: #7f8fa0; padding: 12px; text-align: center; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #key { display: flex; gap: 14px; flex-wrap: wrap; }
+  #key i { display: inline-block; width: 12px; height: 3px; margin-right: 5px; vertical-align: middle; }
+  #foot { display: flex; gap: 22px; flex-wrap: wrap; }
+  #foot b { color: #fff; font-weight: 600; }
+  @media (max-width: 760px) { #main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+</style>
+
+<div id="top"><h1 id="name">Training</h1><span class="soft" id="job"></span></div>
+<div>
+  <div class="bar"><div id="epochbar"></div></div>
+  <div class="bar" id="batchbar"><div id="batchfill"></div></div>
+  <div id="said"><span id="where">Starting…</span><span class="soft" id="time"></span></div>
+</div>
+<div id="main">
+  <div id="picture">
+    <span class="soft" id="picturesays">What the model finds</span>
+    <div><img id="sample" alt="" hidden><span id="empty">A picture appears once the trainer has drawn one.</span></div>
+  </div>
+  <div id="chart">
+    <span class="soft">Score after each epoch</span>
+    <div><svg id="lines" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+      <span id="nochart" style="position:absolute;inset:0;display:grid;place-items:center;color:#7f8fa0">The first epoch has not finished.</span></div>
+    <span id="key"></span>
+  </div>
+</div>
+<div id="foot" class="soft"></div>
+
+<script>
+  const at = (id) => document.getElementById(id);
+
+  // The scores worth drawing, in the order preferred, and what a person would call them.
+  // A detector reports the first two, a classifier the third, habitat the last.
+  const SCORES = [
+    [/mAP50\(B\)$/, 'finds the animal (mAP50)', '#7ee787'],
+    [/mAP50-95\(B\)$/, 'boxes it closely (mAP50-95)', '#2f81f7'],
+    [/accuracy_top1$/, 'right first time', '#7ee787'],
+    [/(^|_|\/)(f1|macro_f1|val_f1)$/i, 'score (F1)', '#7ee787'],
+  ];
+
+  // The phases as the engines name them.
+  const PHASES = {
+    starting: 'Starting', fetching_dataset: 'Downloading the training pictures',
+    loading_model: 'Loading the model', training: 'Training', training_batch: 'Training',
+    validating: 'Checking the scores', validating_batch: 'Checking the scores',
+  };
+
+  function duration(seconds) {
+    if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) return null;
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 1) return 'under a minute';
+    if (minutes < 60) return `${minutes} min`;
+    return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+
+  // One line for each score this run reports, on a 0 to 1 scale.
+  function drawChart(history) {
+    const lines = [];
+    for (const [match, label, colour] of SCORES) {
+      const points = history
+        .map((row) => [row.epoch, row[Object.keys(row).find((name) => match.test(name))]])
+        .filter(([, value]) => typeof value === 'number');
+      if (points.length) lines.push({ label, colour, points });
+    }
+    at('nochart').hidden = lines.length > 0;
+    at('nochart').style.display = lines.length ? 'none' : 'grid';
+
+    const last = Math.max(2, ...history.map((row) => row.epoch || 0));
+    const x = (epoch) => 4 + 92 * (epoch - 1) / (last - 1);
+    const y = (value) => 94 - 88 * Math.max(0, Math.min(1, value));
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((v) =>
+      `<line x1="4" x2="96" y1="${y(v)}" y2="${y(v)}" stroke="#1d2935" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
+    // A single epoch is a point, drawn as a short stroke so that it shows at all.
+    const drawn = lines.map(({ colour, points }) => {
+      const path = points.length === 1
+        ? `M${x(points[0][0])} ${y(points[0][1])}h1.5`
+        : points.map(([e, v], i) => `${i ? 'L' : 'M'}${x(e)} ${y(v)}`).join('');
+      return `<path d="${path}" fill="none" stroke="${colour}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+    });
+    at('lines').innerHTML = grid.join('') + drawn.join('');
+    at('key').replaceChildren(...lines.map(({ label, colour, points }) => {
+      const item = document.createElement('span');
+      const swatch = document.createElement('i');
+      swatch.style.background = colour;
+      item.append(swatch, `${label}: ${points[points.length - 1][1].toFixed(3)}`);
+      return item;
+    }));
+  }
+
+  let shownSample = null;
+  function show(packet) {
+    const { progress = {}, batch = {}, history = [] } = packet;
+    at('name').textContent = packet.model_name ? `Training from ${packet.model_name}` : 'Training';
+    at('job').textContent = packet.job_id ? `job ${packet.job_id}` : '';
+
+    const phase = batch.phase && progress.unit === 'epochs' ? batch.phase : progress.phase;
+    const says = [PHASES[phase] || 'Working'];
+    let share = 0;
+    if (progress.unit === 'epochs' && progress.total) {
+      const epoch = Math.min(batch.epoch || progress.done + 1, progress.total);
+      says.push(`epoch ${epoch} of ${progress.total}`);
+      const within = batch.batches_total && phase === 'training_batch' ? batch.batch / batch.batches_total : 0;
+      share = (progress.done + Math.min(1, within)) / progress.total;
+    } else if (progress.unit === 'bytes') {
+      says.push(`${(progress.done / 1e9).toFixed(1)}${progress.total ? ` of ${(progress.total / 1e9).toFixed(1)}` : ''} GB`);
+      share = progress.total ? progress.done / progress.total : 0;
+    }
+    at('where').textContent = says.join(' · ');
+    at('epochbar').style.width = `${Math.max(0, Math.min(1, share)) * 100}%`;
+    at('batchfill').style.width = batch.batches_total ? `${Math.min(1, batch.batch / batch.batches_total) * 100}%` : '0';
+
+    const times = [];
+    const left = duration(batch.epoch_eta_seconds ?? batch.eta_seconds);
+    if (left) times.push(`${left} left in this step`);
+    const gone = duration(packet.elapsed_s);
+    if (gone) times.push(`running for ${gone}`);
+    at('time').textContent = times.join(' · ');
+
+    drawChart(history);
+
+    // Asked for only when there is a new one.
+    if (packet.sample && packet.sample !== shownSample) {
+      shownSample = packet.sample;
+      const picture = new Image();
+      picture.onload = () => {
+        at('sample').src = picture.src;
+        at('sample').hidden = false;
+        at('empty').style.display = 'none';
+      };
+      picture.src = `/sample?drawn=${packet.sample}`;
+    }
+
+    // Every loss by its own name, which is what somebody tuning a run looks for.
+    const facts = Object.entries(batch).filter(([name]) => /loss/i.test(name))
+      .map(([name, value]) => [name.replace(/^train\//, '').replace(/_/g, ' '), value.toFixed(3)]);
+    if (batch.gpu_memory_bytes) facts.push(['graphics memory', `${(batch.gpu_memory_bytes / 1e9).toFixed(1)} GB`]);
+    at('foot').replaceChildren(...facts.map(([name, value]) => {
+      const item = document.createElement('span');
+      const number = document.createElement('b');
+      number.textContent = value;
+      item.append(`${name} `, number);
+      return item;
+    }));
+  }
+
+  // The same exchange live.html makes. A dropped connection is retried; one refused for half
+  // a minute means the job has ended, and the window goes with it.
+  async function pump() {
+    let acknowledged = null;
+    let goodAt = Date.now();
+    while (true) {
+      try {
+        const response = await fetch('/next', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acknowledged_frame: acknowledged }),
+        });
+        if (response.status === 204) break;
+        if (!response.ok) throw new Error(`/next answered ${response.status}`);
+        const packet = await response.json();
+        show(packet);
+        acknowledged = packet.frame_number;
+        goodAt = Date.now();
+      } catch (error) {
+        if (Date.now() - goodAt > 30000) break;
+        await new Promise((wake) => setTimeout(wake, 1000));
+      }
+    }
+    at('where').textContent = 'This training has finished.';
+    window.close();
+  }
+
+  pump();
+</script>

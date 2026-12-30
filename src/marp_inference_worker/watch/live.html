@@ -112,11 +112,16 @@
   #footer .k { color: #5f6f7f; }
   #footer .v { color: #c9d6e2; }
   #footer .sep { color: #33414f; }
+  /* What is being worked on. The one part of this line somebody walking past
+     reads, so it is large enough to read from standing. */
+  #footer .what { font-size: 13px; }
+  #footer .what .k { color: #9fb0c0; }
+  #footer .what .v { color: #fff; font-weight: 600; }
   /* The watermark. Bottom left, above the footer, faint enough to read the
      video through and large enough to recognise across a room. Never over the
      centre of frame, where the animals are. */
   #mark {
-    position: absolute; left: 12px; bottom: calc(var(--timeline-h) + 23px);
+    position: absolute; left: 12px; bottom: calc(var(--timeline-h) + 28px);
     /* The mark is near square (599x525), not the wide wordmark -- a wordmark
        shrunk into a taskbar slot is an illegible smear, and the M reads at any
        size. Sized so it stays small in a quarter-screen tile. */
@@ -130,19 +135,20 @@
 <div id="bar">
   <span><b id="fps">–</b> fps</span>
   <span class="all"><b id="fpsall">–</b> fps all slots</span>
-  <span id="job"></span>
   <span>frame <b id="frame">–</b></span>
   <span id="count"></span>
 </div>
 <div id="note">waiting for the first frame…</div>
 <img id="mark" src="marp-mark.png" alt="MARP">
 <div id="footer">
+  <span class="what"><span class="k">job</span> <span class="v" id="job">–</span></span>
+  <span class="what"><span class="k">project</span> <span class="v" id="project">–</span></span>
+  <span class="what"><span class="k">dive</span> <span class="v" id="dive">–</span></span>
+  <span class="what"><span class="k">line</span> <span class="v" id="line">–</span></span>
+  <span class="sep">|</span>
   <span><span class="k">gpu</span> <span class="v" id="gpu">–</span></span>
   <span><span class="k">net</span> <span class="v" id="net">–</span></span>
   <span class="sep">|</span>
-  <span><span class="k">project</span> <span class="v" id="project">–</span></span>
-  <span><span class="k">dive</span> <span class="v" id="dive">–</span></span>
-  <span><span class="k">line</span> <span class="v" id="line">–</span></span>
   <span><span class="k">type</span> <span class="v" id="stype">–</span></span>
   <span class="sep">|</span>
   <span><span class="k">video</span> <span class="v" id="video">–</span></span>
@@ -305,7 +311,7 @@
   function updateBar(packet) {
     // The model name is not here: it is in the footer, and repeating it at the
     // top cost the space the frame rates now use.
-    document.getElementById('job').textContent = packet.job_id ? `job ${packet.job_id}` : '';
+    setText('job', packet.job_id);
     document.getElementById('frame').textContent = packet.frame_number;
     onScreen = (packet.tracks || []).length;
     renderDetections();

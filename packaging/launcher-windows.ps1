@@ -15,7 +15,6 @@ if (-not (Test-Path -LiteralPath $Python)) { throw "The active MARP worker runti
 
 $env:MARP_WORKER_INSTALL_ROOT = $InstallRoot
 $env:MARP_WORKER_STATE_DIR = Join-Path $InstallRoot 'state'
-$env:MARP_PLAYER_HOST_DIR = Join-Path $VersionRoot 'player'
 $env:MARP_CHROMIUM_PATH = Join-Path $VersionRoot 'chromium\chrome.exe'
 $Config = Get-Content -LiteralPath (Join-Path $InstallRoot 'config.json') -Raw | ConvertFrom-Json
 $env:MARP_COORDINATOR_URL = $Config.coordinator_url

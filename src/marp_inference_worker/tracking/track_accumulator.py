@@ -214,6 +214,13 @@ class TrackAccumulator:
             })
         return out
 
+    # active_track_ids()
+    # The ids of the tracks still open.
+    # Output: a set of track ids. Used to forget tiles of tracks closed without a row.
+    def active_track_ids(self) -> set[int]:
+
+        return {int(track_id) for track_id in self._active}
+
     # take_aged_out()
     # Closes and yields tracks the tracker has not seen for long enough.
     # Inputs: the current absolute frame index.

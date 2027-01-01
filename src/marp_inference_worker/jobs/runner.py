@@ -264,9 +264,20 @@ _RATE_WINDOW_S = 90.0
 
 # How long the count is left alone after a change did not help, in seconds.
 #
-# Each trial runs a few minutes at a worse count, so trials are spaced out. After
-# the hold the other direction is tried, in case the work has changed since.
-_SLOT_HOLD_S = 15 * 60.0
+# None: the other direction is tried straight away, so the count keeps adjusting
+# to the work rather than sitting still (Isaac, 2027-01-01: fifteen minutes
+# between tries was far too slow -- "adjust and try to run as fast as it can").
+# At the fastest count this means trying one more and one fewer in turn, each
+# for a few minutes, which is what finds a change in the work quickly.
+_SLOT_HOLD_S = 0.0
+
+
+# How often a worker at its most jobs tries one fewer, in seconds.
+#
+# At the ceiling there is no "one more" to try in between, so without this it
+# tried one fewer back to back and spent more than half its time a job short --
+# on a machine where every job had earned its place to get there.
+_CEILING_RECHECK_S = 10 * 60.0
 
 
 # How long a trial may wait for its new count to take effect, in seconds.
@@ -573,6 +584,9 @@ class JobRunner:
 
         # Which way the next trial moves the count: up until more stops helping.
         self._next_trial_step = 1
+
+        # When a worker at its ceiling last tried one fewer.
+        self._last_ceiling_trial_at = 0.0
 
         # Publish the starting figure straight away. Left until the first
         # decision, `/status` fell back to the ceiling and reported three free
@@ -1056,8 +1070,13 @@ class JobRunner:
         can_grow = self._effective_slots < self._slot_count and free >= _GPU_MEMORY_RESERVE_BYTES
         can_shrink = self._effective_slots > 1
 
-        # Try the other way when this one is closed: at the ceiling, or at one.
+        # Try the other way when this one is closed: at the ceiling, or at one. At the
+        # ceiling only now and then, since every job there earned its place.
         if step > 0 and not can_grow:
+            if self._effective_slots >= self._slot_count:
+                if now - self._last_ceiling_trial_at < _CEILING_RECHECK_S:
+                    return
+                self._last_ceiling_trial_at = now
             step = -1
         if step < 0 and not can_shrink:
             step = 1 if can_grow else 0
@@ -1083,7 +1102,7 @@ class JobRunner:
             self._state.note(message)
             return
 
-        # Back, held, and the other direction next, in case the work has changed.
+        # Back, and the other direction next, in case the work has changed.
         self._set_slots(trial["from"], message)
         self._slot_hold_until = now + _SLOT_HOLD_S
         self._next_trial_step = -trial["step"]

@@ -1876,6 +1876,7 @@ def _slot_runner(ceiling: int, effective: int, measured: bool = True):
     live._slot_trial = None
     live._slot_hold_until = 0.0
     live._next_trial_step = 1
+    live._last_ceiling_trial_at = 0.0
     live._jobs_by_slot = {}
     live._preparing = {}
     live._deferred = []
@@ -2034,11 +2035,16 @@ def test_a_machine_that_keeps_getting_faster_grows_to_its_ceiling(monkeypatch) -
 #
 # KyleCAD today did less at ten jobs than at six to eight. Fewer jobs at the same
 # speed is better -- less memory, and less half-done work if the machine stops.
+# Trying one more and one fewer in turn keeps it moving between one and three on
+# this machine, where those cost nothing; it must not drift back up to six.
 def test_too_many_jobs_are_given_back_until_speed_would_drop(monkeypatch) -> None:
 
     live = _slot_runner(ceiling=6, effective=6)
     counts = _simulate(live, monkeypatch, lambda n: 16.0 if n == 1 else 30.0, seconds=4 * 3600)
-    assert _settled_at(counts) == 2
+    last_hour = counts[-3600:]
+    assert max(last_hour) <= 4
+    assert sum(1 for count in last_hour if count <= 3) >= 0.8 * len(last_hour)
+    assert any("keeping 2" in note for note in live._state.notes)
 
 
 # test_low_gpu_memory_sheds_a_job_whatever_the_speed()

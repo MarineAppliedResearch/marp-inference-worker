@@ -385,8 +385,9 @@ class CoordinatorClient:
 
     # check_in()
     # Reports the installed version and asks which releases there are.
-    # Inputs: what is installed, on what, and how an update is going.
-    # Output: MARP's answer, with `desired_release` and `latest_release`.
+    # Inputs: what is installed, on what, how an update is going, what was chosen at this
+    #   computer, and the last resume from MARP it answered.
+    # Output: MARP's answer, with `desired_release`, `latest_release` and `resume_request`.
     def check_in(
         self,
         worker_id: str,
@@ -396,6 +397,8 @@ class CoordinatorClient:
         compute_runtime: str,
         update_state: str | None = None,
         update_message: str | None = None,
+        operator_action: str | None = None,
+        answered_resume: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "installed_version": installed_version,
@@ -407,6 +410,10 @@ class CoordinatorClient:
             body["update_state"] = update_state
         if update_message:
             body["update_message"] = update_message
+        if operator_action:
+            body["operator_action"] = operator_action
+        if answered_resume:
+            body["answered_resume"] = answered_resume
         result = self._post(f"/workers/{coordinator_id(worker_id, 'worker_id')}/check-in", body)
         return result if result is not None else {}
 

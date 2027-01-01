@@ -9,6 +9,9 @@
 # host, url or port field anywhere in the job contract, so push is unrepresentable.
 # HTTP shape belongs here; scheduling and execution do not.
 
+# json measures a live report before it is sent.
+import json
+
 # httpx makes the outbound calls and is already a project dependency.
 import httpx
 from urllib.parse import urljoin, urlparse
@@ -26,6 +29,10 @@ from typing import Any, Mapping
 
 # Route family the worker talks to, from A1 in .marp/task.md.
 _API_PREFIX = "/api/v2/gpu"
+
+
+# Largest live report sent with its tiles; MARP's GPU routes accept 2 MB of JSON.
+_LIVE_BODY_BUDGET = 1_500_000
 
 
 # Most events the coordinator accepts in one batch.
@@ -539,10 +546,14 @@ class CoordinatorClient:
         report: dict[str, Any],
     ) -> dict[str, Any]:
 
-        return self._post(
-            f"/attempts/{attempt_id}/live",
-            {"worker_id": coordinator_id(worker_id, "worker_id"), "lease_epoch": lease_epoch, **report},
-        ) or {}
+        body = {"worker_id": coordinator_id(worker_id, "worker_id"), "lease_epoch": lease_epoch, **report}
+
+        # Tiles ride along with their rows (MARP_API#443). A report that has piled up past
+        # what MARP accepts goes without them: MARP cuts those pictures itself, as before.
+        if len(json.dumps(body)) > _LIVE_BODY_BUDGET:
+            body["rows"] = [{k: v for k, v in row.items() if k != "thumbnail"} for row in body.get("rows") or []]
+
+        return self._post(f"/attempts/{attempt_id}/live", body) or {}
 
     # _post_event_batch()
     # Sends one batch of already-shaped events.

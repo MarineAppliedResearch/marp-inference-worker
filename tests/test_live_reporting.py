@@ -18,6 +18,12 @@ from types import SimpleNamespace
 from marp_inference_worker.jobs.job_process import JobProcess
 from marp_inference_worker.jobs.live_sender import LiveSender
 
+# numpy makes the blank frame the fake decoder yields; the tile sampler crops from it.
+import numpy as np
+
+# A small blank frame, so the engine's tile sampler has pixels to cut (MARP_API#443).
+FRAME = np.zeros((108, 192, 3), dtype=np.uint8)
+
 
 # _animal()
 # One animal crossing the frame for frames 0..59, then nothing.
@@ -85,7 +91,7 @@ def test_the_tracking_engine_reports_each_animal_as_its_track_ends(tmp_path: Pat
     def frame_stream(_capture, _geometry, start, end, on_seek_complete=None):
         on_seek_complete()
         for index in range(start, end):
-            yield DecodedFrame(index=index, time_s=index / 25.0, image="image")
+            yield DecodedFrame(index=index, time_s=index / 25.0, image=FRAME)
 
     monkeypatch.setattr(tracking_engine, "resolve_device", lambda *_args: "cpu")
     monkeypatch.setattr(tracking_engine, "open_video", lambda _source: (Capture(), VideoGeometry(1920, 1080, 25.0, 200)))
@@ -104,7 +110,9 @@ def test_the_tracking_engine_reports_each_animal_as_its_track_ends(tmp_path: Pat
     written = [json.loads(line) for line in (tmp_path / "observations.jsonl").read_text().splitlines()]
     sent = [row for r in reports for row in r["rows"]]
     assert len(written) == 1
-    assert sent == written
+    # Each row sent carries its tile (MARP_API#443); the results file does not.
+    assert [{k: v for k, v in row.items() if k != "thumbnail"} for row in sent] == written
+    assert sent[0]["thumbnail"]["framenum"] == written[0]["observation_frame"]
 
     # Sent when the track aged out, 30 frames after the animal left at 59 -- not at 200.
     carrying = next(r for r in reports if r["rows"])

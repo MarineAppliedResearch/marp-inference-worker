@@ -58,6 +58,9 @@ from marp_inference_worker.tracking.observations import build_observation
 # Track gathering, ageing out, and the range seam.
 from marp_inference_worker.tracking.track_accumulator import TrackAccumulator
 
+# Tiles for each observation's picture, cut while the frames are decoded (MARP_API#443).
+from marp_inference_worker.tracking.tile_sampler import TileSampler
+
 # Device resolution, which refuses rather than falling back to CPU.
 from marp_inference_worker.system.device import cuda_device_count, resolve_device
 
@@ -621,6 +624,9 @@ class TrackingEngine(BaseEngine):
         live_rows: list[dict[str, Any]] = []
         report_live = live_reporter(ctx)
 
+        # Each track's picture, kept while the frames are decoded (MARP_API#443).
+        tiles = TileSampler(data_type)
+
         try:
             # One line per observation, written as tracks finish, so a long job
             # never holds all its results in memory either.
@@ -675,6 +681,9 @@ class TrackingEngine(BaseEngine):
 
                     track_ids_seen.update(track["track_id"] for track in live_tracks)
 
+                    # Keep the tiles this frame offers, while the frame is still here.
+                    tiles.observe(frame.image, frame.index, live_tracks)
+
                     if watch.showing():
                         watch.present(
                             frame,
@@ -695,7 +704,11 @@ class TrackingEngine(BaseEngine):
                             frame_rate=geometry.frame_rate,
                             data_type=data_type,
                             live=live_rows,
+                            tiles=tiles,
                         )
+
+                    # Forget the tiles of any track closed without a row, too short to count.
+                    tiles.keep_only(accumulator.active_track_ids())
 
                     frames_processed += 1
 
@@ -773,6 +786,7 @@ class TrackingEngine(BaseEngine):
                         frame_rate=geometry.frame_rate,
                         data_type=data_type,
                         live=live_rows,
+                        tiles=tiles,
                     )
                 report_live(start_frame + frames_processed, rows=live_rows, tracks=[])
                 live_rows = []
@@ -942,6 +956,7 @@ class TrackingEngine(BaseEngine):
         frame_rate: float,
         data_type: str,
         live: list[dict[str, Any]] | None = None,
+        tiles: TileSampler | None = None,
     ) -> int:
 
         # Reduce the dense track to keyframes labelled start/middle/end.
@@ -972,7 +987,12 @@ class TrackingEngine(BaseEngine):
         # One JSON object per line, so the file streams both ways.
         results_file.write(json.dumps(observation) + "\n")
 
+        # The tile for the observation's frame, taken whether or not it is sent, so the
+        # sampler lets go of it. Only the live row carries it: the results file stays
+        # as it was, and a row that reaches MARP only through it is pictured by MARP.
+        tile = tiles.take(ended.track_id, observation["observation_frame"]) if tiles else None
+
         # And the same row to MARP now, when the caller is reporting live.
         if live is not None:
-            live.append(observation)
+            live.append({**observation, "thumbnail": tile} if tile else observation)
         return 1

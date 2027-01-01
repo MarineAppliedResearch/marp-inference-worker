@@ -244,15 +244,44 @@ _VRAM_PER_JOB_BYTES = 1536 * 1024 * 1024
 _MAX_DERIVED_SLOTS = 16
 
 
-# How busy the GPU may be, on average, and still be given another job (percent).
+# How much more total throughput one more job must buy to be kept (a fraction).
 #
-# The goal is a card that is never idle (Isaac, 2026-12-24: "as close to 100%
-# utilization as possible"). Utilisation is a share of time some kernel was
-# running, so it is the same measure whatever mix of models is running -- frames
-# per second was not: a habitat job samples sparse frames and read several times
-# faster than a tracking job, so the total jumped with the mix, not the load.
-# Below 100 because one more job past saturation only queues behind the others.
-_GPU_BUSY_TARGET = 90.0
+# The goal is the most frames per hour, not the busiest card (Isaac, 2027-01-01:
+# "find the way to run the fastest throughput"). Utilisation was the old signal
+# and it disagreed: ABYSS read 100% busy and did ~35 frames a second at three,
+# four and five jobs alike, and KyleCAD did less at ten than at six to eight.
+# Past saturation another job only slows the others, so it has to prove itself.
+# The same margin judges a job given back, so the two directions agree.
+_SLOT_GAIN_MARGIN = 0.05
+
+
+# How long one speed measurement runs, in seconds.
+#
+# Long enough that a stretch of busy or empty seabed does not decide: a tracking
+# job at six frames a second reads about 500 frames in this time.
+_RATE_WINDOW_S = 90.0
+
+
+# How long the count is left alone after a change did not help, in seconds.
+#
+# Each trial runs a few minutes at a worse count, so trials are spaced out. After
+# the hold the other direction is tried, in case the work has changed since.
+_SLOT_HOLD_S = 15 * 60.0
+
+
+# How long a trial may wait for its new count to take effect, in seconds.
+#
+# Fewer jobs takes effect only when one finishes, which on a lightly loaded
+# machine can take most of a job's length; more jobs waits on the queue.
+_SLOT_TRIAL_TIMEOUT_S = 40 * 60.0
+
+
+# How long a slot may stand empty before a measurement is thrown away, in seconds.
+#
+# A finished job's slot is refilled at the next poll, and a measurement should
+# survive that. A slot that stays empty means the queue is short, and speeds
+# taken with fewer jobs than counted would judge the wrong count.
+_SLOT_REFILL_GRACE_S = 30.0
 
 
 # Free GPU memory to keep in hand before taking another job, in bytes.
@@ -509,6 +538,10 @@ class JobRunner:
         # it can do if it is allowed to run once.
         self._effective_slots = 1 if slot_count is None else self._slot_count
 
+        # Whether the count is found by measuring. An explicit --slots is believed
+        # and held, apart from giving a job back when GPU memory runs out.
+        self._slots_measured = slot_count is None
+
         # How many places the job windows are laid out in (#89). The most this machine
         # has run at once, remembered, so a window's place is the same all day.
         self._layout_path = state_dir / "watch-layout.json"
@@ -520,9 +553,26 @@ class JobRunner:
         self._last_slot_decision_at = 0.0
 
         # GPU readings since the last decision: (utilisation %, least free bytes).
-        # Averaged at each decision, so one busy or idle second does not decide.
+        # Only the free memory decides now; the readings guard against running out.
         self._gpu_samples: list[tuple[float, int]] = []
         self._last_gpu_sample_at = 0.0
+
+        # The speed measurement under way: the count it is for, when it started,
+        # and each measurable job's frames done at that moment.
+        self._rate_window: dict[str, Any] | None = None
+
+        # When a slot first stood empty during the measurement, or None while full.
+        self._unfilled_since: float | None = None
+
+        # The trial under way: which way the count moved, from what, and each
+        # job's speed before the move. None between trials.
+        self._slot_trial: dict[str, Any] | None = None
+
+        # No new trial before this moment, after one that did not help.
+        self._slot_hold_until = 0.0
+
+        # Which way the next trial moves the count: up until more stops helping.
+        self._next_trial_step = 1
 
         # Publish the starting figure straight away. Left until the first
         # decision, `/status` fell back to the ceiling and reported three free
@@ -849,17 +899,14 @@ class JobRunner:
         return self._live_slot_count() - len(self._jobs_by_slot) - len(self._preparing)
 
     # _live_slot_count()
-    # How many jobs to run at once: enough to keep the GPU busy.
+    # How many jobs to run at once: as many as raise the total speed.
     # Inputs: none; reads the running jobs and the GPU.
     # Output: between 1 and the configured slot count.
     #
-    # **Measured, not derived.** The GPU is read about once a second; at each
-    # decision, with every slot busy and past its warm-up, one more job is taken
-    # on while the card averaged under `_GPU_BUSY_TARGET` and has
-    # `_GPU_MEMORY_RESERVE_BYTES` free, and one is given back when free memory
-    # falls under `_GPU_MEMORY_FLOOR_BYTES`. There is no real-time target: a window
-    # shows whatever speed the work runs at (Isaac, 2026-12-24). A machine whose
-    # GPU reports nothing holds where it is.
+    # **Measured by speed, not by how busy the card looks.** The count moves one
+    # job at a time as a trial: each job's frames per second is measured before
+    # and after, and the move is kept only if total speed rose by
+    # `_SLOT_GAIN_MARGIN`. A machine whose GPU reports nothing holds where it is.
     def _live_slot_count(self) -> int:
 
         now = time.monotonic()
@@ -873,45 +920,187 @@ class JobRunner:
                 reading = None
             if reading is not None:
                 self._gpu_samples.append(reading)
+                self._gpu_samples = self._gpu_samples[-60:]
 
-        # One decision per interval, so each is followed by enough running time to
-        # see its effect.
-        if now - self._last_slot_decision_at < _SLOT_DECISION_INTERVAL_S:
+        # With no GPU reading there is no memory guard, so the count is not moved.
+        if not self._gpu_samples:
+            return self._effective_slots
+        free = min(sample[1] for sample in self._gpu_samples[-5:])
+
+        # Out of memory costs a failed job, so give one back at once -- but only
+        # once per interval, or one reading would shed every slot in seconds.
+        if free < _GPU_MEMORY_FLOOR_BYTES and self._effective_slots > 1:
+            if now - self._last_slot_decision_at >= _SLOT_DECISION_INTERVAL_S:
+                self._last_slot_decision_at = now
+                self._set_slots(self._effective_slots - 1, f"GPU memory down to {free / 2**30:.1f} GB free; taking {self._effective_slots - 1} at a time")
+                self._slot_trial = None
+                self._rate_window = None
+                self._slot_hold_until = now + _SLOT_HOLD_S
             return self._effective_slots
 
-        # Every slot busy and past its warm-up: an idle slot says the queue is
-        # short, and a job loading its model leaves the card idle for a reason
-        # more jobs would not fix. Readings taken meanwhile describe neither.
-        warmed = 0
+        # An explicit --slots is held.
+        if not self._slots_measured:
+            return self._effective_slots
+
+        # A trial whose count never took effect -- the queue ran short, or no
+        # job finished -- is given up, back where it started.
+        trial = self._slot_trial
+        if trial is not None and now - trial["started"] > _SLOT_TRIAL_TIMEOUT_S:
+            self._end_trial(now, kept=False, message=f"could not try {self._effective_slots} at a time; back to {trial['from']}")
+            return self._effective_slots
+
+        rates = self._measure_rates(now)
+        if rates is None:
+            return self._effective_slots
+
+        # Between trials: start one, unless holding after one that did not help.
+        if trial is None:
+            if now >= self._slot_hold_until:
+                self._start_trial(now, rates, free)
+            return self._effective_slots
+
+        # A trial's answer: how fast the jobs that ran through it go now, against
+        # before. Comparing each job with itself keeps the mix of models out of
+        # it -- a habitat job reads several times faster than a tracking job.
+        common = [key for key in rates if key in trial["before"] and trial["before"][key] > 0]
+        if not common:
+            self._end_trial(now, kept=False, message=f"no job ran through the trial of {self._effective_slots}; back to {trial['from']}")
+            return self._effective_slots
+        ratios = sorted(rates[key] / trial["before"][key] for key in common)
+        each = ratios[len(ratios) // 2] if len(ratios) % 2 else (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2]) / 2
+
+        # Total speed at the new count against the old, counting each job as one
+        # share: n jobs each at `each` of their old speed, against `from` jobs.
+        moved_to = self._effective_slots
+        gain = moved_to * each / trial["from"]
+        if trial["step"] > 0:
+            kept = gain >= 1 + _SLOT_GAIN_MARGIN
+        else:
+            kept = gain > 1 / (1 + _SLOT_GAIN_MARGIN)
+        change = f"{(gain - 1) * 100:+.0f}%"
+        if kept:
+            message = f"{moved_to} at a time is {change} against {trial['from']}; keeping {moved_to}"
+        else:
+            message = f"{moved_to} at a time is {change} against {trial['from']}; back to {trial['from']}"
+        self._end_trial(now, kept=kept, message=message)
+
+        # A move that helped is followed straight away by another the same way,
+        # measured from the speeds just taken.
+        if kept:
+            self._start_trial(now, rates, free)
+        return self._effective_slots
+
+    # _measure_rates()
+    # Each running job's frames per second over the last window, once it is done.
+    # Inputs: now, from time.monotonic(). Output: {attempt: frames per second},
+    # or None while a window is still running or was thrown away.
+    #
+    # A window counts only while every slot is filled -- a slot empty for longer
+    # than a refill would judge the wrong count -- and starts only once every job
+    # is past its warm-up. Only jobs reading frames are measured.
+    def _measure_rates(self, now: float) -> dict[str, float] | None:
+
+        running = len(self._jobs_by_slot) + len(getattr(self, "_preparing", {}))
+
+        # Fewer jobs than counted: allowed for a refill, not for longer.
+        if running < self._effective_slots:
+            if self._unfilled_since is None:
+                self._unfilled_since = now
+            if now - self._unfilled_since > _SLOT_REFILL_GRACE_S:
+                self._rate_window = None
+            return None
+        self._unfilled_since = None
+
+        # A job left over from a higher count, still finishing: wait for it.
+        if running > self._effective_slots:
+            self._rate_window = None
+            return None
+
+        # Frames done by each job that is reading frames now.
+        done: dict[str, int] = {}
+        warmed = True
         for job in self._jobs_by_slot.values():
             progress = job.current_progress()
-            if float(progress.get("elapsed_s") or 0) > _SLOT_WARMUP_S and progress.get("done"):
-                warmed += 1
-        if warmed < self._effective_slots or not self._gpu_samples:
-            if warmed < self._effective_slots:
-                self._gpu_samples = []
-            return self._effective_slots
+            if float(progress.get("elapsed_s") or 0) <= _SLOT_WARMUP_S or not progress.get("done"):
+                warmed = False
+                continue
+            if progress.get("phase", "inferring") == "inferring":
+                done[str(getattr(job, "attempt_id", id(job)))] = int(progress["done"])
 
-        self._last_slot_decision_at = now
-        busy = sum(sample[0] for sample in self._gpu_samples) / len(self._gpu_samples)
-        free = min(sample[1] for sample in self._gpu_samples)
-        self._gpu_samples = []
+        # Start a window only with every job warmed up and something to measure.
+        window = self._rate_window
+        if window is None or window["count"] != self._effective_slots:
+            self._rate_window = {"count": self._effective_slots, "start": now, "done": done} if warmed and done else None
+            return None
+        if now - window["start"] < _RATE_WINDOW_S:
+            return None
 
-        if free < _GPU_MEMORY_FLOOR_BYTES and self._effective_slots > 1:
-            self._effective_slots -= 1
-            self._state.note(
-                f"GPU memory down to {free / 2**30:.1f} GB free; taking {self._effective_slots} at a time"
-            )
-        elif (busy < _GPU_BUSY_TARGET and free >= _GPU_MEMORY_RESERVE_BYTES
-                and self._effective_slots < self._slot_count):
-            self._effective_slots += 1
-            self._state.note(f"GPU {busy:.0f}% busy with {self._effective_slots - 1}; taking {self._effective_slots} at a time")
+        # Speeds of the jobs that read frames the whole window; the next window
+        # starts here, so measurements follow on without a gap.
+        elapsed = now - window["start"]
+        rates = {
+            key: (done[key] - window["done"][key]) / elapsed
+            for key in done
+            if key in window["done"] and done[key] > window["done"][key]
+        }
+        self._rate_window = {"count": self._effective_slots, "start": now, "done": done}
+        return rates or None
 
-        # Publish it, so `/status` reports free slots against what the worker
-        # will actually take rather than against the ceiling.
+    # _start_trial()
+    # Moves the count one job, remembering each job's speed before the move.
+    # Inputs: now, the speeds at the current count, and the least free GPU bytes.
+    # Output: none. Holds instead when neither direction is possible.
+    def _start_trial(self, now: float, rates: dict[str, float], free: int) -> None:
+
+        step = self._next_trial_step
+        can_grow = self._effective_slots < self._slot_count and free >= _GPU_MEMORY_RESERVE_BYTES
+        can_shrink = self._effective_slots > 1
+
+        # Try the other way when this one is closed: at the ceiling, or at one.
+        if step > 0 and not can_grow:
+            step = -1
+        if step < 0 and not can_shrink:
+            step = 1 if can_grow else 0
+        if step == 0:
+            self._slot_hold_until = now + _SLOT_HOLD_S
+            return
+
+        self._slot_trial = {"step": step, "from": self._effective_slots, "before": dict(rates), "started": now}
+        self._rate_window = None
+        self._set_slots(self._effective_slots + step)
+
+    # _end_trial()
+    # Keeps the trial's count or goes back, and says which.
+    # Inputs: now, whether it is kept, and the line for the worker log.
+    # Output: none.
+    def _end_trial(self, now: float, kept: bool, message: str) -> None:
+
+        trial = self._slot_trial
+        self._slot_trial = None
+        self._rate_window = None
+        if kept:
+            self._next_trial_step = trial["step"]
+            self._state.note(message)
+            return
+
+        # Back, held, and the other direction next, in case the work has changed.
+        self._set_slots(trial["from"], message)
+        self._slot_hold_until = now + _SLOT_HOLD_S
+        self._next_trial_step = -trial["step"]
+
+    # _set_slots()
+    # Sets how many jobs to run at once and publishes it.
+    # Inputs: the count, and a line for the worker log if there is one.
+    # Output: none.
+    def _set_slots(self, count: int, message: str | None = None) -> None:
+
+        self._effective_slots = max(1, min(self._slot_count, count))
+        if message:
+            self._state.note(message)
+
+        # Published so `/status` reports free slots against what the worker will
+        # actually take rather than against the ceiling.
         self._state.set_permitted_slots(self._effective_slots)
-
-        return self._effective_slots
 
     # _read_layout_slots()
     # How many windows this machine was laid out for last time.
@@ -1008,11 +1197,15 @@ class JobRunner:
             return []
 
         # Bounded by the live count, not the configured one, so a worker that
-        # has shed a slot to keep its windows at real time does not immediately
-        # offer it back on the next poll.
+        # has shed a slot does not immediately offer it back on the next poll.
         live = self._live_slot_count()
 
-        free = [index for index in range(live) if index not in self._jobs_by_slot and index not in self._preparing]
+        # Counted, not numbered: any free place up to the ceiling, as many as the
+        # live count leaves room for. Numbered, a lower count took effect only when
+        # the job in its top slot happened to finish, while the others were refilled.
+        room = live - len(self._jobs_by_slot) - len(self._preparing)
+        free = [index for index in range(self._slot_count) if index not in self._jobs_by_slot and index not in self._preparing]
+        free = free[:max(0, room)]
 
         # A lease held back for an earlier attempt still owes a slot (#73).
         return free[:max(0, len(free) - len(self._deferred))]

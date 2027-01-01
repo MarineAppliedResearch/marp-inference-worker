@@ -32,6 +32,12 @@ from marp_inference_worker.tracking.observations import (
 )
 from marp_inference_worker.tracking.track_accumulator import TrackAccumulator
 
+# numpy makes the blank frame the fake decoders yield; the tile sampler crops from it.
+import numpy as np
+
+# A small blank frame, so the engine's tile sampler has pixels to cut (MARP_API#443).
+FRAME = np.zeros((108, 192, 3), dtype=np.uint8)
+
 
 # Frame geometry the synthetic detections are expressed against.
 _FRAME_WIDTH = 1920
@@ -687,9 +693,12 @@ def test_tracking_engine_reports_phases_in_actual_work_order(tmp_path: Path, mon
         def finish_range(self):
             return []
 
+        def active_track_ids(self):
+            return set()
+
     def frame_stream(_capture, _geometry, start, _end, on_seek_complete=None):
         on_seek_complete()
-        yield DecodedFrame(index=start, time_s=start / 30.0, image="image")
+        yield DecodedFrame(index=start, time_s=start / 30.0, image=FRAME)
 
     monkeypatch.setattr(tracking_engine, "resolve_device", lambda *_args: "cpu")
     monkeypatch.setattr(
@@ -1351,7 +1360,7 @@ def test_infer_stream_applies_the_options_it_is_given() -> None:
             seen.update(kwargs)
             return [SimpleNamespace(boxes=None)]
 
-    frames = [SimpleNamespace(image="frame-0", index=0)]
+    frames = [SimpleNamespace(image=FRAME, index=0)]
 
     list(
         UltralyticsEngine().infer_stream(
@@ -1436,12 +1445,15 @@ def _drive_engine(tmp_path, monkeypatch, start: int, end: int, frames_available:
         def finish_range(self):
             return []
 
+        def active_track_ids(self):
+            return set()
+
     # The video runs out after `frames_available`, however much was asked for.
     def frame_stream(_capture, _geometry, begin, _end, on_seek_complete=None):
         if on_seek_complete:
             on_seek_complete()
         for offset in range(frames_available):
-            yield DecodedFrame(index=begin + offset, time_s=(begin + offset) / 30.0, image="image")
+            yield DecodedFrame(index=begin + offset, time_s=(begin + offset) / 30.0, image=FRAME)
 
     monkeypatch.setattr(tracking_engine, "resolve_device", lambda *_args: "cpu")
     monkeypatch.setattr(
@@ -1603,9 +1615,12 @@ def _watch_window_built_for(tmp_path: Path, monkeypatch, frame_range: dict) -> d
         def finish_range(self):
             return []
 
+        def active_track_ids(self):
+            return set()
+
     def frame_stream(_capture, _geometry, start, _end, on_seek_complete=None):
         on_seek_complete()
-        yield DecodedFrame(index=start, time_s=start / 30.0, image="image")
+        yield DecodedFrame(index=start, time_s=start / 30.0, image=FRAME)
 
     monkeypatch.setattr(tracking_engine, "resolve_device", lambda *_args: "cpu")
     monkeypatch.setattr(

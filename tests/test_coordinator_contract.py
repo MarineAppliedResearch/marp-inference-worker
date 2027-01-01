@@ -431,6 +431,29 @@ def test_a_live_report_goes_to_the_attempts_live_route(coordinator) -> None:
     assert call["body"]["worker_id"] == 65
 
 
+# test_a_live_report_too_big_for_marp_goes_without_its_tiles()
+# Verifies tiles ride with their rows, and are dropped from a report past MARP's limit (MARP_API#443).
+# Inputs: the coordinator fixture.
+# Output: pytest pass/fail result.
+#
+# MARP refuses a body over its limit whole, which would lose the rows too; without
+# the tile MARP cuts that picture itself, so only the tile is given up.
+def test_a_live_report_too_big_for_marp_goes_without_its_tiles(coordinator) -> None:
+
+    client, recorder = coordinator
+    tile = {"jpeg_base64": "x" * 40_000, "framenum": 5, "source_width": 1920, "source_height": 1080}
+
+    client.post_live(attempt_id="228", worker_id="65", lease_epoch=1,
+                     report={"through_frame": 40, "rows": [{"track_id": 1, "thumbnail": tile}]})
+    client.post_live(attempt_id="228", worker_id="65", lease_epoch=1,
+                     report={"through_frame": 80, "rows": [{"track_id": n, "thumbnail": tile} for n in range(60)]})
+
+    small, big = recorder.for_path("/live")
+    assert small["body"]["rows"][0]["thumbnail"] == tile
+    assert len(big["body"]["rows"]) == 60
+    assert all("thumbnail" not in row for row in big["body"]["rows"])
+
+
 # test_a_metric_batch_uses_the_kind_the_coordinator_accepts()
 # Verifies the kind translation.
 # Inputs: the coordinator fixture.

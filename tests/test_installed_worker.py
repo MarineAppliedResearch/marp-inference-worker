@@ -11,6 +11,7 @@ import pytest
 
 from marp_inference_worker.installation import credential_store
 from marp_inference_worker.installation import launcher
+from marp_inference_worker.installation import operator_control
 from marp_inference_worker.installation import updater
 from marp_inference_worker.installation.platform_info import current_platform
 from marp_inference_worker.installation.updater import UpdateInstaller, is_newer
@@ -178,10 +179,11 @@ class _Marp:
     """Answers check-ins with the given releases, and records what the worker said."""
 
     def __init__(self, **releases) -> None:
-        self.releases, self.said = releases, []
+        self.releases, self.said, self.heard = releases, [], []
 
-    def check_in(self, *_args, update_state=None, update_message=None):
+    def check_in(self, *_args, update_state=None, update_message=None, operator_action=None, answered_resume=None):
         self.said.append((update_state, update_message))
+        self.heard.append((operator_action, answered_resume))
         return self.releases
 
 
@@ -191,6 +193,67 @@ def _worker(monkeypatch, tmp_path, marp) -> JobRunner:
     runner = JobRunner(client=marp, state_dir=tmp_path, worker_state=WorkerState(), slot_count=1)
     runner.identity = SimpleNamespace(worker_id="268", local_id="here")
     return runner
+
+
+# --- A worker stopped at its own computer, resumed from MARP ----------------------------
+
+
+def _stopped(monkeypatch, tmp_path, marp) -> JobRunner:
+    monkeypatch.setenv("MARP_WORKER_STATE_DIR", str(tmp_path))
+    runner = _worker(monkeypatch, tmp_path, marp)
+    operator_control.write_action("stop")
+    runner._state.set_operator_action("stop")
+    return runner
+
+
+def test_marp_hears_of_a_stop_at_once_and_can_undo_it(monkeypatch, tmp_path) -> None:
+    marp = _Marp()
+    runner = _stopped(monkeypatch, tmp_path, marp)
+    runner._state.set_operator_action("running")
+    runner._check_for_update(force=True)
+    runner._check_for_update()
+    assert marp.heard == [("running", None)]
+
+    # Told without waiting for the minute to pass.
+    runner._state.set_operator_action("stop")
+    marp.releases = {"resume_request": "2027-01-01T20:00:00.000Z"}
+    runner._check_for_update()
+    assert marp.heard[-1] == ("stop", None)
+    assert runner.free_slots() > 0 and operator_control.read_action() == "running"
+    assert runner._state.describe()["last_notice"] == "MARP resumed this worker"
+
+    # And MARP hears at once that it was done.
+    runner._check_for_update()
+    assert marp.heard[-1] == ("running", "2027-01-01T20:00:00.000Z")
+
+
+def test_a_stop_chosen_after_marp_resumed_it_stands(monkeypatch, tmp_path) -> None:
+    marp = _Marp(resume_request="2027-01-01T20:00:00.000Z")
+    runner = _stopped(monkeypatch, tmp_path, marp)
+    runner._check_for_update(force=True)
+
+    # Stopped again before MARP heard, so the same resume comes back, also after a restart.
+    operator_control.write_action("stop")
+    runner._state.set_operator_action("stop")
+    runner._check_for_update()
+    again = _worker(monkeypatch, tmp_path, marp)
+    again._state.set_operator_action(operator_control.read_action())
+    again._check_for_update(force=True)
+    assert again.free_slots() == 0 and operator_control.read_action() == "stop"
+
+    # A later press of Resume in MARP is a new one.
+    marp.releases = {"resume_request": "2027-01-01T21:00:00.000Z"}
+    again._check_for_update(force=True)
+    assert again.free_slots() > 0 and operator_control.read_action() == "running"
+
+
+def test_a_choice_made_while_marp_is_answering_stands(monkeypatch, tmp_path) -> None:
+    marp = _Marp()
+    runner = _stopped(monkeypatch, tmp_path, marp)
+    runner._state.set_operator_action("finish")
+    runner._obey_resume("2027-01-01T20:00:00.000Z", "stop")
+    assert runner._state.operator_action() == "finish" and operator_control.read_action() == "finish"
+    assert operator_control.answered_resume() == "2027-01-01T20:00:00.000Z"
 
 
 def _wait_for(condition) -> None:

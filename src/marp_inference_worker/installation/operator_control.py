@@ -29,11 +29,31 @@ def read_action() -> str:
     return action if action in VALID_ACTIONS else "finish"
 
 
-def write_action(action: str) -> None:
+# answered_resume()
+# The last resume MARP asked for that this worker has answered, or None.
+# Kept beside the choice, so a restart does not obey the same one again and undo a Stop
+# chosen since.
+def answered_resume() -> str | None:
+    try:
+        answered = json.loads(state_path().read_text(encoding="utf-8-sig")).get("answered_resume")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(answered) if answered else None
+
+
+# write_action()
+# Records what the worker should do from now on.
+# Inputs: the action, and the resume from MARP it answers, when it does.
+# Output: none.
+def write_action(action: str, answers: str | None = None) -> None:
     if action not in VALID_ACTIONS:
         raise ValueError(f"unknown operator action: {action}")
     path = state_path()
+    choice = {"action": action}
+    answered = answers or answered_resume()
+    if answered:
+        choice["answered_resume"] = answered
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"action": action}, indent=2), encoding="utf-8")
+    temporary.write_text(json.dumps(choice, indent=2), encoding="utf-8")
     temporary.replace(path)

@@ -70,6 +70,7 @@ from marp_inference_worker.jobs.job_spec import AttemptEnvelope, is_stop_action
 # What a crashed training attempt left on this machine to resume from (#91).
 from marp_inference_worker.jobs import local_checkpoint
 from marp_inference_worker.installation import schedule
+from marp_inference_worker.installation.operator_control import answered_resume, write_action
 from marp_inference_worker.installation.platform_info import current_platform, installed_compute_runtime
 
 # Model caching, which verifies the artifact hash before use.
@@ -561,6 +562,9 @@ class JobRunner:
         self._update_error: str | None = None
         self._update_not_before = 0.0
         self._last_update_check = 0.0
+
+        # What MARP was last told had been chosen at this computer.
+        self._told_action: str | None = None
 
     # capabilities()
     # Describes this machine, for enrolment and for /status.
@@ -1141,7 +1145,11 @@ class JobRunner:
         if self.identity is None or self.identity.worker_id is None:
             return
         now = time.monotonic()
-        if not force and now - self._last_update_check < _UPDATE_CHECK_INTERVAL_S:
+
+        # A choice made at this computer is told to MARP at once, not on the interval.
+        action = self._state.operator_action()
+        waited = now - self._last_update_check >= _UPDATE_CHECK_INTERVAL_S
+        if not force and not waited and action == self._told_action:
             return
         self._last_update_check = now
         report_path = self._state_dir / "switch-result.json"
@@ -1149,7 +1157,10 @@ class JobRunner:
         response = self._check_in(
             report.get("update_state") or ("updating" if self._update_release else None),
             report.get("message"),
+            action,
         )
+        self._told_action = action
+        self._obey_resume(response.get("resume_request"), action)
         if report:
             if report.get("refused"):
                 self._refuse_release(str(report["refused"]))
@@ -1166,15 +1177,37 @@ class JobRunner:
 
     # _check_in()
     # Tells MARP which version this is and how an update is going.
-    # Inputs: the update state and a message, either of which may be None.
-    # Output: MARP's answer, which names the releases it has.
-    def _check_in(self, update_state: str | None = None, update_message: str | None = None) -> dict[str, Any]:
+    # Inputs: the update state and a message, either of which may be None, and what was
+    #   chosen at this computer.
+    # Output: MARP's answer, which names the releases it has and any resume asked for.
+    def _check_in(
+        self, update_state: str | None = None, update_message: str | None = None, action: str | None = None,
+    ) -> dict[str, Any]:
 
         system, architecture = current_platform()
         return self._client.check_in(
             self.identity.worker_id, worker_version(), system, architecture, installed_compute_runtime(),
             update_state=update_state, update_message=update_message,
+            operator_action=action or self._state.operator_action(), answered_resume=answered_resume(),
         ) or {}
+
+    # _obey_resume()
+    # Takes work again when MARP asks it of a worker stopped at this computer.
+    # Inputs: the resume MARP asks for, or None, and the choice MARP was told of.
+    # Output: none.
+    # Each is obeyed once. MARP goes on sending it until it hears it was answered, and the
+    # person here may have chosen Stop again by then: the later choice stands.
+    def _obey_resume(self, request: Any, told: str) -> None:
+
+        if not request or str(request) == answered_resume():
+            return
+        action = self._state.operator_action()
+        if action != told:
+            write_action(action, answers=str(request))
+            return
+        write_action("running", answers=str(request))
+        self._state.set_operator_action("running")
+        self._state.note("MARP resumed this worker")
 
     # _release_to_install()
     # Which release this worker should move to, if any.

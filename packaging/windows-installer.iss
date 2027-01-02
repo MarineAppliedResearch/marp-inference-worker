@@ -30,6 +30,14 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 Uninstallable=yes
 
+; What to do when Smart App Control blocks setup, whose files carry no paid signature.
+#define HowToUnblock "1. Open Windows Security.%n2. Choose App & browser control, then Smart App Control settings.%n3. Choose Off, then run this installer again.%n%nThis turns the protection off for every program, not just MARP. Some computers cannot turn it back on without resetting Windows"
+
+[Messages]
+; Shown when Windows refuses setup's own program, before any of [Code] can run. Setup
+; adds the full stop, then Windows' reason and error number.
+LdrCannotExecTemp=Windows blocked the MARP worker. This is usually Smart App Control, which blocks programs it does not recognize.%n%nTo install the worker:%n{#HowToUnblock}
+
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{tmp}\marp-worker-payload"; Flags: deleteafterinstall recursesubdirs createallsubdirs
 
@@ -73,6 +81,22 @@ begin
   At := Pos('"', S);
   if At > 0 then
     Result := Copy(S, 1, At - 1);
+end;
+
+{ What to do about Smart App Control when it is on, or nothing. It can let setup start and
+  then block a file setup installs, and the log names only the file. }
+function SmartAppControlHelp(): String;
+var
+  State: Cardinal;
+begin
+  Result := '';
+  if RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Control\CI\Policy',
+      'VerifiedAndReputablePolicyState', State) and (State = 1) then
+  begin
+    Result := '{#HowToUnblock}';
+    StringChangeEx(Result, '%n', #13#10, True);
+    Result := #13#10#13#10 + 'Smart App Control is on and may have blocked it. To turn it off:' + #13#10 + Result + '.';
+  end;
 end;
 
 { The server page: /SERVER= first, then the existing install's, then the build's default. }
@@ -163,7 +187,7 @@ begin
       Before := 'The worker that was already on this computer has been started again.' + #13#10;
     MsgBox('MARP Worker Setup {#WorkerVersion} ({#WorkerRevision}) failed.' + #13#10 +
       Before + 'Error details are saved in:' + #13#10 +
-      ExpandConstant('{app}\setup.log'), mbError, MB_OK);
+      ExpandConstant('{app}\setup.log') + SmartAppControlHelp(), mbError, MB_OK);
     RaiseException('MARP Worker Setup {#WorkerVersion} ({#WorkerRevision}) failed.');
   end;
 end;

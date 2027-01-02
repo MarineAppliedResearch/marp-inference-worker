@@ -530,3 +530,21 @@ def test_the_installer_goes_back_before_it_shows_the_failure() -> None:
     failed = _SCRIPT.read_text(encoding="utf-8").split("if ResultCode <> 0 then", 1)[1]
 
     assert failed.index("-GoBack") < failed.index("MsgBox(") < failed.index("RaiseException(")
+
+
+# test_a_block_by_windows_says_what_to_do()
+# Verifies setup explains Smart App Control both where Windows can stop it.
+# Inputs: none.
+# Output: pytest pass/fail result.
+#
+# Before this a volunteer saw only "error 4551" and had nowhere to go from there.
+def test_a_block_by_windows_says_what_to_do() -> None:
+
+    script = _SCRIPT.read_text(encoding="utf-8")
+    help_text = next(line for line in script.splitlines() if line.startswith("#define HowToUnblock "))
+    blocked = next(line for line in script.splitlines() if line.startswith("LdrCannotExecTemp="))
+
+    assert "Smart App Control settings" in help_text
+    assert "every program, not just MARP" in help_text
+    assert blocked.endswith("{#HowToUnblock}")
+    assert "{app}\\setup.log') + SmartAppControlHelp(), mbError" in script

@@ -74,6 +74,9 @@ The installer is on the Workers tab in MARP. Setup looks at the computer and dow
 runtime that suits it. Nothing has to be installed first. The downloads come from their usual
 public sites, or from MARP when one of those cannot be reached.
 
+The worker carries no paid signature, so Windows blocks it where Smart App Control is on. Setup
+and the Workers tab both say how to turn that off.
+
 ## Developing
 
 Python 3.12 is required: `pyproject.toml` sets the range. On Windows one dependency,
